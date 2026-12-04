@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+Documents only: the code is the same as 0.1.0.
+
+- The README and the kernel reference, `docs/kernel.md`, are rewritten to be clear at a first reading.
+
 ## 0.1.0
 
 The first release.
