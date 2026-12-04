@@ -1,0 +1,173 @@
+"""A deployment as a YAML file: which plugins are mounted, and with which
+settings.
+
+    # firebox.yml
+    - id: store
+      name: shop:Store
+      config:
+        directory: data
+    - id: app
+      name: shop:WebApp
+    - id: server
+      name: shop:Server
+      config:
+        port: 8765
+
+The file is a list of entries.  An entry has an ``id``, the ``name`` of
+its plugin, and the plugin's ``config``.  The form is Cordis's: a root
+file, and patches over it.
+
+A patch is a file of the same form.  An entry of a patch with an id that
+is there already changes that entry: its ``config`` is laid over the one
+that is there, member by member.  An entry with a new id is added.  So a
+deployment keeps what is its own (a port, a directory) in a patch, beside
+a root that it shares.
+
+No secret is written in such a file.  A setting names where a secret is:
+a file, or a variable of the environment.
+"""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Mapping, Sequence
+from importlib.metadata import entry_points
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from firebox.plugin import Plugin
+
+GROUP = "firebox.plugins"
+"""The group of entry points under which a package names its plugins."""
+
+
+class BadEntry(ValueError):
+    """An entry of a deployment file is not one: its form, its plugin, or
+    its settings."""
+
+
+class Entry(BaseModel):
+    """One plugin of a deployment.  In a patch, ``name`` can be left out
+    for an id that is there already."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1)
+    name: str | None = None
+    """The plugin: the name of an entry point of the group
+    ``firebox.plugins``, or ``module:Class``."""
+    config: dict[str, Any] = {}
+    disabled: bool | None = None
+    """An entry that is disabled is not mounted."""
+
+
+def read(path: str | Path) -> list[Entry]:
+    """The entries of one file.  A file with nothing in it has none."""
+    where = Path(path)
+    found = yaml.safe_load(where.read_text(encoding="utf-8"))
+    if found is None:
+        return []
+    if not isinstance(found, list):
+        raise BadEntry(f"{where} is not a list of entries")
+    try:
+        entries = [Entry.model_validate(one) for one in found]
+    except ValidationError as error:
+        raise BadEntry(f"{where}: {error}") from error
+    ids = [entry.id for entry in entries]
+    for id in ids:
+        if ids.count(id) > 1:
+            raise BadEntry(f"{where} has the id '{id}' twice")
+    return entries
+
+
+def laid_over(under: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
+    """*over* on *under*: an object is laid over an object member by
+    member, and anything else takes the place of what was there."""
+    merged = dict(under)
+    for name, value in over.items():
+        there = merged.get(name)
+        merged[name] = laid_over(there, value) if isinstance(there, Mapping) and isinstance(value, Mapping) else value
+    return merged
+
+
+def patched(entries: Sequence[Entry], patch: Sequence[Entry]) -> list[Entry]:
+    """*entries* with *patch* over them, by id."""
+    by_id = {entry.id: entry for entry in entries}
+    for change in patch:
+        there = by_id.get(change.id)
+        if there is None:
+            by_id[change.id] = change
+        else:
+            by_id[change.id] = Entry(
+                id=change.id,
+                name=change.name if change.name is not None else there.name,
+                config=laid_over(there.config, change.config),
+                disabled=change.disabled if change.disabled is not None else there.disabled,
+            )
+    return list(by_id.values())
+
+
+def beside(path: Path) -> Path:
+    """The patch that goes with a root file by its name:
+    ``firebox.patch.yml`` beside ``firebox.yml``."""
+    return path.with_name(f"{path.stem}.patch{path.suffix}")
+
+
+def load(path: str | Path, *patches: str | Path) -> list[Entry]:
+    """The entries of a deployment: the root file, the patch beside it
+    when there is one, and then each of *patches*, in order."""
+    root = Path(path)
+    entries = read(root)
+    for patch in ([beside(root)] if beside(root).is_file() else []) + [Path(one) for one in patches]:
+        entries = patched(entries, read(patch))
+    return entries
+
+
+def member(name: str) -> Any:
+    """What ``module:name`` names: a member of a module.  A plugin's
+    settings name a function of the deployment's own this way."""
+    module, colon, of = name.partition(":")
+    if colon == "" or module == "" or of == "":
+        raise BadEntry(f"'{name}' is not of the form module:name")
+    try:
+        return getattr(importlib.import_module(module), of)
+    except (ImportError, AttributeError) as error:
+        raise BadEntry(f"there is no '{name}': {error}") from error
+
+
+def resolve(name: str) -> type[Plugin[Any]]:
+    """The plugin of a name: ``module:Class``, or an entry point of the
+    group ``firebox.plugins``."""
+    if ":" in name:
+        try:
+            found = member(name)
+        except BadEntry as error:
+            raise BadEntry(f"there is no plugin '{name}': {error.__cause__ or error}") from error
+    else:
+        known = {point.name: point for point in entry_points(group=GROUP)}
+        if name not in known:
+            raise BadEntry(f"there is no plugin '{name}': the entry points of '{GROUP}' are {', '.join(sorted(known)) or 'none'}")
+        found = known[name].load()
+    if not (isinstance(found, type) and issubclass(found, Plugin)):
+        raise BadEntry(f"'{name}' is not a plugin: {found!r}")
+    return found
+
+
+def plugins(entries: Sequence[Entry]) -> dict[str, Plugin[Any]]:
+    """The plugin of each entry that is not disabled, made with its
+    settings, under the id of its entry."""
+    made: dict[str, Plugin[Any]] = {}
+    for entry in entries:
+        if entry.disabled:
+            continue
+        if entry.name is None:
+            raise BadEntry(f"the entry '{entry.id}' names no plugin")
+        plugin = resolve(entry.name)
+        try:
+            made[entry.id] = plugin(plugin.Config.model_validate(entry.config))
+        except ValidationError as error:
+            raise BadEntry(f"the settings of '{entry.id}' ({entry.name}) do not fit: {error}") from error
+    return made

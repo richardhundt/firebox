@@ -1,0 +1,177 @@
+"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-7)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from kernel_plugins import EVENTS, DeskPlugin, Kind, Store, StoreConfig, StorePlugin, Wide, WideConfig
+
+from firebox import GRACE, BadEntry, Entry, GroupOf, Kernel, Unmet, laid_over, load, member, patched, plugins, read, resolve
+from firebox.__main__ import kernel_of, main
+
+ROOT = """
+# A list of entries: an id, the name of the plugin, and its settings.
+- id: store
+  name: kernel_plugins:StorePlugin
+  config:
+    path: data/store.db
+    cache: {size: 10, ttl: 60}
+    tags: [a, b]
+- id: desk
+  name: kernel_plugins:DeskPlugin
+"""
+
+
+def written(folder: Path, name: str, text: str) -> Path:
+    path = folder / name
+    path.write_text(text)
+    return path
+
+
+def test_config_1_a_deployment_is_a_list_of_entries(tmp_path: Path) -> None:
+    entries = read(written(tmp_path, "firebox.yml", ROOT))
+    assert entries == [
+        Entry(id="store", name="kernel_plugins:StorePlugin", config={"path": "data/store.db", "cache": {"size": 10, "ttl": 60}, "tags": ["a", "b"]}),
+        Entry(id="desk", name="kernel_plugins:DeskPlugin"),
+    ]
+    # A file with nothing in it, or an empty list, has no entry.
+    assert read(written(tmp_path, "empty.yml", "# nothing\n")) == [] and read(written(tmp_path, "list.yml", "[]\n")) == []
+    for text, said in (
+        ("store: {}\n", "is not a list of entries"),
+        ("- name: x\n", "id"),
+        ("- id: a\n  plugin: x\n", "plugin"),
+        ("- id: a\n- id: a\n", "has the id 'a' twice"),
+        ("- id: ''\n", "id"),
+    ):
+        with pytest.raises(BadEntry, match=said):
+            read(written(tmp_path, "bad.yml", text))
+
+
+def test_config_2_a_patch_changes_an_entry_by_its_id_and_adds_one_with_a_new_id(tmp_path: Path) -> None:
+    root = read(written(tmp_path, "firebox.yml", ROOT))
+    patch = read(
+        written(
+            tmp_path,
+            "machine.yml",
+            """
+- id: store
+  config:
+    path: /var/store.db
+    cache: {size: 99}
+    tags: [c]
+- id: bell
+  name: kernel_plugins:DeskPlugin
+  disabled: true
+""",
+        )
+    )
+    after = patched(root, patch)
+    assert [entry.id for entry in after] == ["store", "desk", "bell"]
+    # The name stays, an object is laid over member by member, and a list takes the place of the list.
+    assert after[0] == Entry(id="store", name="kernel_plugins:StorePlugin", config={"path": "/var/store.db", "cache": {"size": 99, "ttl": 60}, "tags": ["c"]})
+    assert after[1] == root[1] and after[2].disabled is True
+    assert laid_over({"a": {"b": 1, "c": 2}, "d": [1]}, {"a": {"b": 3}, "d": [2], "e": None}) == {"a": {"b": 3, "c": 2}, "d": [2], "e": None}
+    # A patch can name another plugin for an id, and can disable an entry.
+    again = patched(after, [Entry(id="desk", name="kernel_plugins:StorePlugin"), Entry(id="store", disabled=True)])
+    assert again[1].name == "kernel_plugins:StorePlugin" and again[0].disabled is True and again[0].config == after[0].config
+    # The settings stay under a patch that gives another name: a member of the plugin before is enough to refuse the entry.
+    swapped = patched(root, [Entry(id="store", name="kernel_plugins:DeskPlugin")])
+    assert swapped[0].config == root[0].config
+    with pytest.raises(BadEntry, match="the settings of 'store' .* do not fit"):
+        plugins(swapped)
+    # What a deployment does instead: the entry is disabled, and another id has the other plugin.
+    instead = plugins(patched(root, [Entry(id="store", disabled=True), Entry(id="till", name="kernel_plugins:DeskPlugin")]))
+    assert list(instead) == ["desk", "till"]
+
+
+def test_config_3_the_patch_beside_the_root_is_laid_over_it_and_then_each_patch_that_is_named(tmp_path: Path) -> None:
+    root = written(tmp_path, "firebox.yml", ROOT)
+    assert load(root)[0].config["path"] == "data/store.db"
+    written(tmp_path, "firebox.patch.yml", "- id: store\n  config: {path: beside.db}\n")
+    assert load(root)[0].config["path"] == "beside.db"
+    overlay = written(tmp_path, "overlay.yml", "- id: store\n  config: {path: overlay.db}\n")
+    last = written(tmp_path, "last.yml", "- id: store\n  config: {cache: {ttl: 1}}\n")
+    assert load(root, overlay, last)[0].config == {"path": "overlay.db", "cache": {"size": 10, "ttl": 1}, "tags": ["a", "b"]}
+    with pytest.raises(FileNotFoundError):
+        load(root, tmp_path / "nowhere.yml")
+
+
+def test_config_4_a_name_is_a_plugin_by_its_module_or_by_an_entry_point() -> None:
+    assert resolve("kernel_plugins:StorePlugin") is StorePlugin and StorePlugin.Config is StoreConfig
+    # The settings of a plugin are the ones that its class is written with, also through a base of several plugins.
+    assert Kind.Config is StoreConfig and Wide.Config is WideConfig and Wide().config.width == 1
+
+    class Plain(Kind):
+        """A plugin of that base which names no settings has the base's."""
+
+    assert Plain.Config is StoreConfig and Plain().config.path == "store.db"
+    # A short name is an entry point of the group ``firebox.plugins``: firebox's own is ``group``.
+    assert resolve("group") is GroupOf
+    # ``module:name`` names any member of a module: a plugin's settings name a function so.
+    assert member("kernel_plugins:a_function")() == "called"
+    for name, said in (("kernel_plugins", "is not of the form module:name"), ("kernel_plugins:", "is not of the form"), ("kernel_plugins:nothing", "there is no 'kernel_plugins:nothing'")):
+        with pytest.raises(BadEntry, match=said):
+            member(name)
+    for name, said in (
+        ("kernel_plugins:Nothing", "there is no plugin 'kernel_plugins:Nothing'"),
+        ("no_such_module:Thing", "there is no plugin 'no_such_module:Thing'"),
+        ("kernel_plugins:NotAPlugin", "'kernel_plugins:NotAPlugin' is not a plugin"),
+        ("kernel_plugins:Store", "is not a plugin"),
+        # Other packages add their plugins to the group: which there are is not this project's to say, but `group` is its own.
+        ("nothing-of-that-name", r"there is no plugin 'nothing-of-that-name': the entry points of 'firebox.plugins' are .*\bgroup\b"),
+    ):
+        with pytest.raises(BadEntry, match=said):
+            resolve(name)
+
+
+async def test_config_5_each_entry_is_a_plugin_with_its_settings_and_a_disabled_one_is_not_mounted(tmp_path: Path) -> None:
+    made = plugins(read(written(tmp_path, "firebox.yml", ROOT)))
+    assert list(made) == ["store", "desk"] and isinstance(made["store"], StorePlugin) and isinstance(made["desk"], DeskPlugin)
+    assert made["store"].config == StoreConfig(path="data/store.db", cache={"size": 10, "ttl": 60}, tags=["a", "b"])
+    # A path in the settings is taken from the root of the kernel.
+    EVENTS.clear()
+    async with Kernel(made, root=tmp_path) as kernel:
+        assert kernel.get(Store).path == str(tmp_path / "data/store.db")
+    assert EVENTS == ["store mounted", "desk mounted", "desk unmounted", "store unmounted"]
+    # Settings that the plugin does not have, an entry that names no plugin, and one that is disabled.
+    for patch, said in (
+        ([Entry(id="store", config={"colour": "red"})], "the settings of 'store' .* do not fit"),
+        ([Entry(id="store", config={"cache": {"size": "big"}})], "the settings of 'store'"),
+        ([Entry(id="bell")], "the entry 'bell' names no plugin"),
+    ):
+        with pytest.raises(BadEntry, match=said):
+            plugins(patched(read(tmp_path / "firebox.yml"), patch))
+    without = plugins(patched(read(tmp_path / "firebox.yml"), [Entry(id="store", disabled=True)]))
+    assert list(without) == ["desk"]
+    with pytest.raises(Unmet, match="'desk' needs Store"):
+        Kernel(without).order()
+
+
+def test_config_6_the_commands_plan_and_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Listed with the one that needs the other first.
+    root = written(tmp_path, "firebox.yml", "- id: desk\n  name: kernel_plugins:DeskPlugin\n- id: store\n  name: kernel_plugins:StorePlugin\n")
+    assert main(["plan", str(root)]) == 0
+    assert capsys.readouterr().out.splitlines() == ["store: StorePlugin, needs nothing, provides Store", "desk: DeskPlugin, needs Store, provides Desk"]
+    patch = written(tmp_path, "off.yml", "- id: store\n  disabled: true\n")
+    assert main(["plan", str(root), "--patch", str(patch)]) == 1 and "Unmet: 'desk' needs Store" in capsys.readouterr().err
+    # Neither plugin has a task, so there is nothing to run: it is said, and everything is unmounted.
+    EVENTS.clear()
+    assert main(["run", str(root)]) == 1 and "NothingToRun" in capsys.readouterr().err
+    assert EVENTS == ["store mounted", "desk mounted", "desk unmounted", "store unmounted"]
+    assert main(["plan", str(tmp_path / "nowhere.yml")]) == 1 and "FileNotFoundError" in capsys.readouterr().err
+
+
+async def test_config_7_a_path_in_the_settings_is_taken_from_the_directory_of_the_root_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "deployment").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    root = written(tmp_path / "deployment", "firebox.yml", "- id: store\n  name: kernel_plugins:StorePlugin\n  config: {path: data/store.db}\n")
+    # Wherever the command is run from.
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    kernel = kernel_of("../deployment/firebox.yml", [])
+    assert kernel.root == root.parent.resolve()
+    async with kernel:
+        assert kernel.get(Store).path == str(root.parent.resolve() / "data/store.db")
+    # The grace of the command is the kernel's; with none given it is ten seconds.
+    assert kernel.grace == GRACE == 10.0 and kernel_of("../deployment/firebox.yml", [], 2.5).grace == 2.5
+    assert main(["plan", "../deployment/firebox.yml", "--grace", "2.5"]) == 0

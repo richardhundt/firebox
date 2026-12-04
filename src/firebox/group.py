@@ -1,0 +1,89 @@
+"""A group of entries, as a plugin: some plugins that are mounted together
+under one entry, with services of their own.
+
+    - id: app
+      name: shop:WebApp
+    - id: acme
+      name: group
+      config:
+        root: tenants/acme             # what a path in the settings of its entries is taken from
+        include: tenant.yml            # a list of entries, as a deployment file is
+        entries:                       # laid over the included ones by id, as a patch is
+          - id: store
+            config: {directory: orders}
+
+A plugin of the group is given a service of the group, or else of the
+nearest group above (``Context.group``).  So two such entries can each
+have a store and a sign-in of their own, and share the app that is above
+them both.  The entries are written once, in the file that is
+included, and each group says what is its own.
+
+The plugin needs what the plugins of its group need and do not provide
+themselves, so that it is mounted after whatever provides that above.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from firebox.config import Entry, patched, plugins, read
+from firebox.kernel import Group
+from firebox.plugin import Context, Plugin, PluginConfig
+
+
+class GroupConfig(PluginConfig):
+    include: Path | None = None
+    """A file with a list of entries.  A path that does not start at the
+    root is taken from the directory of the group above."""
+    entries: list[Entry] = []
+    """The entries of the group; with ``include``, laid over the included
+    ones by id, as a patch is over a root file."""
+    root: Path | None = None
+    """What a path in the settings of the group's entries is taken from.
+    With none, it is as for the group above."""
+
+
+class GroupOf[C: GroupConfig = GroupConfig](Plugin[C]):
+    """Mounts its entries as a group under itself.
+
+    A subclass can change a step: ``entries`` says which entries there
+    are, and ``within`` what their paths are taken from.  One with more
+    settings is written with them: ``class MountedGroup(GroupOf[MountConfig])``.
+    """
+
+    def __init__(self, config: C | None = None) -> None:
+        super().__init__(config)
+        self.group: Group | None = None
+        """The group, while this plugin is mounted."""
+        self._made: dict[Path, dict[str, Plugin[Any]]] = {}
+
+    def entries(self, root: Path) -> list[Entry]:
+        """The entries of the group: the included ones, with the entries
+        of the settings over them."""
+        included = read(root / self.config.include) if self.config.include is not None else []
+        return patched(included, self.config.entries)
+
+    def within(self, root: Path) -> Path:
+        """What a path in the settings of the group's entries is taken
+        from, for a group that is mounted with *root*."""
+        return root if self.config.root is None else root / self.config.root
+
+    def plugins(self, root: Path) -> dict[str, Plugin[Any]]:
+        """The plugin of each entry of the group, made once."""
+        if root not in self._made:
+            self._made[root] = plugins(self.entries(root))
+        return self._made[root]
+
+    def needed(self, root: Path) -> tuple[type, ...]:
+        inner = self.plugins(root)
+        own = {service for plugin in inner.values() for service in plugin.provides}
+        needs = [service for plugin in inner.values() for service in plugin.needed(self.within(root))]
+        return tuple(dict.fromkeys(service for service in needs if service not in own))
+
+    async def mount(self, ctx: Context) -> None:
+        self.group = await ctx.group(self.plugins(ctx.root), root=self.within(ctx.root))
+        ctx.defer(self._gone)
+
+    def _gone(self) -> None:
+        self.group = None

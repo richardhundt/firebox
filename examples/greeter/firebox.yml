@@ -1,0 +1,14 @@
+# A deployment: a list of entries, each a plugin with its settings.
+# The order does not matter: firebox mounts each plugin after what it needs.
+- id: greeter
+  name: greeter:Greeter
+  config:
+    greeting: Hello
+
+- id: counter
+  name: greeter:Counter
+
+- id: names
+  name: greeter:Names
+  config:
+    names: [Ada, Grace]

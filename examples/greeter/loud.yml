@@ -1,0 +1,5 @@
+# A patch: laid over firebox.yml by id.
+#   python -m firebox run firebox.yml --patch loud.yml
+- id: greeter
+  config:
+    greeting: HELLO

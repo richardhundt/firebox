@@ -1,0 +1,6 @@
+# What the source archive carries beside the package: the tests with their
+# helper, the reference and the example.
+include CHANGELOG.md
+recursive-include tests *.py
+recursive-include docs *.md
+recursive-include examples *.py *.yml

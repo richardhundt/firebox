@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools >= 77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "firebox"
+version = "0.1.0"
+requires-python = ">=3.13"
+description = "A small kernel for Python applications made of plugins: services, typed events, groups, and a deployment as a YAML file"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["plugins", "kernel", "dependency injection", "events", "asyncio"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Framework :: AsyncIO",
+  "Typing :: Typed",
+]
+# Pydantic is for a plugin's settings, PyYAML for a deployment file, and Typer
+# for the commands `plan` and `run`.  Nothing else: firebox knows nothing of
+# what is built on it.
+dependencies = [
+  "pydantic>=2.10",
+  "pyyaml>=6",
+  "typer>=0.29",
+]
+
+# What a deployment file names by a short name.  An application adds its own
+# plugins to this group from its own package.
+[project.entry-points."firebox.plugins"]
+group = "firebox:GroupOf"
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8",
+  "pytest-asyncio>=1.5",
+]
+
+[project.urls]
+Repository = "https://github.com/richardhundt/firebox"
+Documentation = "https://github.com/richardhundt/firebox/blob/main/docs/kernel.md"
+Changelog = "https://github.com/richardhundt/firebox/blob/main/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+firebox = ["py.typed"]
+
+[tool.pyright]
+pythonVersion = "3.13"
+extraPaths = ["tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
