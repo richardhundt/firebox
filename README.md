@@ -1,8 +1,8 @@
 # Firebox
 
-Firebox is a plugin microkernel for server-side Python: the kernel reads one YAML deployment file, mounts the plugins in dependency order, lets them meet through typed services and events, and reverses every effect on shutdown. In the terms of the [Cordis paper](https://github.com/cordiverse/paper), it is a meta-framework for spatiotemporal composability — that is a promise of two kinds:
+Firebox is a plugin microkernel for server-side Python: the kernel reads one YAML deployment file, mounts the plugins in dependency order, lets them meet through typed services and events, and reverses every effect on shutdown. In the terms of the [Cordis paper](https://github.com/cordiverse/paper), it is a meta-framework for spatiotemporal composability, focusing on two main guarantees:
 
-- **Temporal composability (revertible effects).** When a plugin is disabled or unmounted, the changes it made — event listeners, services, started servers, opened connections — are undone in reverse order, so the application returns to its prior state with no leftover leaks.
+- **Temporal composability (revertible effects).** When a plugin is disabled or unmounted, the changes it made (event listeners, services, started servers, opened connections) are undone in reverse order, so the application returns to its prior state with no leftover leaks.
 - **Spatial composability (reactive coeffects).** Plugins compose in scoped groups: a plugin reaches only the services it declared, in its own group or an ancestor; sibling groups never see each other, and whole groups mount and unmount while the application runs — one tenant's stack, a REST server brought up and taken down, a component replaced without downtime.
 
 The kernel is about 1,300 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
