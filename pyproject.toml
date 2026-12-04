@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "firebox"
-version = "0.1.1"
+version = "0.2.0"
 requires-python = ">=3.13"
 description = "A small kernel for Python applications made of plugins: services, typed events, groups, and a deployment as a YAML file"
 readme = "README.md"

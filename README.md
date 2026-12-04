@@ -5,7 +5,7 @@ Firebox is a plugin microkernel for Python applications inspired by [Cordis](htt
 - **Temporal composability (revertible effects).** When a plugin is disabled or unmounted, the changes it made (event listeners, services, started servers, opened connections) are undone in reverse order, so the application returns to its prior state with no leftover leaks.
 - **Spatial composability (reactive coeffects).** Plugins compose in scoped groups: a plugin reaches only the services it declared, in its own group or an ancestor; sibling groups never see each other, and whole groups mount and unmount while the application runs — one tenant's stack, a REST server brought up and taken down, a component replaced without downtime.
 
-The kernel is about 1,300 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
+The kernel is about 1,800 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
 
 # Everything is a Plugin
 
@@ -13,10 +13,10 @@ Firebox lets you assemble your application through a layered YAML plugin configu
 
 The kernel works as follows:
 
-1. **A plugin declares its dependencies in code.** Each plugin lists the services it needs and the ones it provides. The kernel resolves the mount order from these declarations and rejects the deployment up front if they cannot be satisfied, before any plugin is mounted.
-2. **Services are identified by type.** The service key is the Python class itself, so code that holds the class can instantiate the service directly; service references are ordinary imports, and type checkers and linters keep working on them. A plugin can retrieve only what it declared, so the resolved order is always the real dependency order.
+1. **A plugin declares its dependencies in code.** Each plugin lists the services it needs and the ones it provides. The kernel resolves the mount order from these declarations. If the declarations cannot be satisfied, the kernel rejects the deployment before any plugin is mounted. The check covers the groups that the deployment file declares (see Groups). `python -m firebox plan` runs the same check without mounting anything.
+2. **Services are identified by type.** The registry key is the service's Python class, so there is no separate table that maps names to classes, and no string key to keep in step with the code. A plugin refers to a service by importing its class, so type checkers and linters check every reference: `ctx.get(App)` returns an `App`. A plugin can retrieve only what it declared, so the resolved order is always the real dependency order.
 3. **All effects are reversible.** Services provided, context managers entered, listeners registered and tasks spawned all go through the plugin context, and each is undone when the plugin unmounts.
-4. **Tasks stop before anything unmounts.** Tasks start after every plugin is mounted, and every task has stopped before the first plugin unmounts, so a running task can never touch a service another plugin has torn down.
+4. **Tasks stop before anything unmounts.** Tasks start after every plugin is mounted, and the kernel stops every task before the first plugin unmounts, so a running task does not touch a service another plugin has torn down. The one exception is a task that ignores cancellation: the kernel logs an error, leaves that task running, and unmounts the rest. `python -m firebox run` then exits with status 1.
 5. **Plugins interact through typed events.** The event's class defines how it is dispatched: tell (`Told`), ask (`Asked`), or wrap an owner's operation (`Around`). The plugin firing an event and the plugins listening to it never reference each other.
 
 The full reference is [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md): each part, the rules and their tests, the design choices, a comparison with Cordis, and the limitations.
@@ -89,6 +89,9 @@ class Counter(Plugin):
 $ python -m firebox plan firebox.yml
 counter: Counter, needs nothing, provides nothing
 names: Names, needs nothing, provides NameList
+    names:
+    - Ada
+    - Grace
 greeter: Greeter, needs NameList, provides nothing
 
 $ python -m firebox run firebox.yml
@@ -109,7 +112,7 @@ Python 3.13 or later.
 
 ## The plugin context
 
-A plugin is a subclass of `Plugin` with `needs` and `provides` on the class and one step, `async mount(ctx)`. Its configuration is a Pydantic model, declared as `Plugin[MyConfig]` and validated against the entry's `config`; unknown keys are rejected. `mount()` receives a `Context`:
+A plugin is a subclass of `Plugin` with `needs` and `provides` on the class and one lifecycle method, `async mount(ctx)`. Its configuration is a Pydantic model, declared as `Plugin[MyConfig]` and validated against the entry's `config`; unknown keys are rejected. `mount()` receives a `Context`:
 
 | | |
 |---|---|
@@ -122,6 +125,7 @@ A plugin is a subclass of `Plugin` with `needs` and `provides` on the class and 
 | `ctx.on(Event, listener)` | Register an event listener until unmount; `prepend=True` puts it first. |
 | `ctx.events` | The event bus of the plugin's group. A plugin fires its own events here. |
 | `await ctx.group(plugins)` | Mount a child group of plugins (see Groups). |
+| `ctx.home` | The group that the plugin is in, to add, remove or replace the plugins beside it. |
 | `ctx.id`, `ctx.name`, `ctx.root`, `ctx.grace` | Entry id; group-qualified name (`acme/store`); base directory for relative config paths; the configured grace period. |
 
 ## Events
@@ -130,13 +134,13 @@ A plugin listens with `ctx.on`; whoever owns an operation fires its events. Ther
 
 | Event class | Fire with | Behaviour | Listener takes |
 |---|---|---|---|
-| `Told` | `emit` | Calls every listener in order; awaits nothing. | `(event)` |
+| `Told` | `emit` | Calls every listener in order and awaits nothing, so its listeners must be sync functions. | `(event)` |
 | `Told` | `parallel` | Runs every listener and awaits their results together; a failing listener does not stop the others, and the errors are re-raised to the caller as one `ExceptionGroup`. | `(event)` |
 | `Asked[R]` | `serial` | Awaits listeners in order until one returns an answer (anything other than `None` or `False`). | `(event)` |
-| `Asked[R]` | `bail` | Same, without awaiting results. | `(event)` |
+| `Asked[R]` | `bail` | Calls listeners in order, without awaiting, until one returns an answer. Its listeners must be sync functions. | `(event)` |
 | `Around[R]` | `waterfall` | Each listener wraps the next; the innermost call runs the owner's own operation. | `(event, next)` |
 
-A listener's signature is fixed by the event class it listens to. The check runs at type-check time where the code is typed, and at mount time via `ctx.on`; a listener of the wrong shape is refused, as is an event fired in a way its class does not define. `ctx.events.once(Event, listener)` registers a listener for the next event of that class alone.
+A listener's signature is fixed by the event class it listens to. `ctx.on` raises `TypeError` for a listener with the wrong signature, and a type checker reports the same mistake earlier in typed code. A firing method raises `TypeError` for an event of a class that it cannot fire. `ctx.events.once(Event, listener)` registers a listener for the next event of that class only.
 
 An `Around` event lets a plugin wrap an operation owned elsewhere, without the owner knowing the plugin:
 
@@ -157,24 +161,37 @@ async def checked(charging: Charging, next: Next) -> Receipt:
 ctx.on(Charging, checked)
 ```
 
-A waterfall listener may modify the event it passes on, modify the result, or short-circuit and skip the owner's operation entirely. Firebox does not sandbox plugins: a listener runs with the full rights of the process, and whoever writes such a listener or deploys it is responsible for what it does. To keep this auditable, the deployment logs every listener when it starts: `'fraud' is around Charging`, `'mailer' listens to OrderPlaced`.
+A waterfall listener may modify the event it passes on, modify the result, or short-circuit and skip the owner's operation entirely. Firebox does not sandbox plugins: a listener runs with the full rights of the process, and whoever writes such a listener or deploys it is responsible for what it does. The kernel logs every listener when it is registered, so that an operator can audit them: `'fraud' is around Charging`, `'mailer' listens to OrderPlaced`.
 
 ## Groups
 
-Plugins can be bundled into a group. A group can be mounted at the root, or by another plugin, so a subtree of functionality composes into your application recursively: a group's own members can mount groups in turn. A group has its own services: a plugin resolves a service in its own group first, then in the groups above, and sibling groups are never visible to each other. Events travel along the group's line, up and down, never sideways. A group stops as a unit: its tasks end, its plugins unmount, and nothing else is touched. Groups suit multi-tenant deployments (one group per tenant, each with its own stores and directories) and components that start and stop while the rest of the application runs. Groups are declared in the deployment file like any other plugin; see [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#groups) for the rules.
+Plugins can be bundled into a group. A group can be mounted at the top level, or by another plugin, so a subtree of functionality composes into your application recursively: a group's own members can mount groups in turn. A group has its own services: a plugin resolves a service in its own group first, then in the groups above, and sibling groups are never visible to each other. An event reaches the group that fired it, the groups above it and the groups below it, and never a sibling group. A group stops as a unit: its tasks end, its plugins unmount, and nothing else is touched. Groups suit multi-tenant deployments (one group per tenant, each with its own stores and directories) and components that start and stop while the rest of the application runs. Groups are declared in the deployment file like any other plugin; see [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#groups) for the rules.
+
+## Changing a running deployment
+
+A plugin can be added, removed or replaced while the deployment runs:
+
+```python
+await kernel.add("tap", Tap())           # mounted, its tasks started
+await kernel.replace("store", Store2())   # the plugins that need the store are mounted again
+await kernel.remove("tap")
+```
+
+Each plugin is `pending`, `active` or `failed`. The kernel mounts a pending plugin when the services it needs are provided, and unmounts an active plugin, after the plugins that depend on it, when one of those services goes away. A `mount` that raises in a running deployment marks that plugin as failed and leaves the rest running. `kernel.states()` reports the state of every plugin. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#changing-a-running-group) for the rules.
 
 ## The deployment file
 
-A deployment is a YAML list of entries. Each entry has an `id`, a plugin `name` (`module:Class`, or a short name resolved through an entry point in the `firebox.plugins` group), and `config` for the plugin's settings.
+A deployment is a YAML list of entries in a root file. Each entry has an `id`, a plugin `name`, and `config` for the plugin's settings. The `name` is `module:Class`, or a short name that resolves through an entry point in the entry-point group `firebox.plugins`.
 
-Patches are additional YAML files applied over the list by id: an entry in a patch with an existing id overrides it (dicts merge member by member; everything else replaces), a new id adds an entry. The patch next to the root file (`firebox.patch.yml`) is applied automatically, so machine-specific ports and directories need no flags. `python -m firebox plan` prints the composed list and the resolved mount order without mounting anything.
+Patches are additional YAML files applied over the list by id: an entry in a patch with an existing id overrides that entry, and an entry with a new id adds one. In an override, mappings merge key by key, and any other value, including a list, replaces the existing value. The patch next to the root file (`firebox.patch.yml`) is applied automatically, so machine-specific ports and directories need no flags. `python -m firebox plan` composes the list and prints its plugins in the resolved mount order, each with what it needs and provides and with its settings, without mounting anything. It therefore shows what a patch changed.
 
 Convention: `config` should reference secrets by environment variable or file path, never inline. Nothing in the kernel enforces this.
 
 ## Limitations
 
 - It is not a sandbox. A plugin runs with full access to the process, and nothing restricts what it reads or changes.
-- It does not hot-swap individual plugins in a running deployment. Groups come and go as a whole.
+- A plugin that is replaced or mounted again starts from nothing: its in-memory state is lost.
+- It does not restart a failed plugin by itself, and it does not apply a changed deployment file to a running deployment.
 - A patch can add and override config keys, not remove them.
 - `run` waits for the tasks that exist when the kernel has started; a task spawned by a group mounted later is not waited on.
 - It does not check that a plugin is compatible with this version of firebox.

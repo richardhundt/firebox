@@ -35,8 +35,8 @@ or by a short name that a package gives it as an entry point of the group
 ``firebox.plugins``.
 
 The kernel mounts when it starts and unmounts when it stops; the tasks of
-its plugins end before any plugin is unmounted.  It replaces no plugin
-while it runs, though a group can be mounted and stopped while it does.
+its plugins end before any plugin is unmounted.  While it runs, a plugin
+can be added, removed or replaced, and a group can be mounted and stopped.
 It does not keep a plugin from anything: a plugin is code of the
 deployment's own choosing, in the same process.
 
@@ -50,10 +50,10 @@ two commands.
 from firebox.config import GROUP, BadEntry, Entry, beside, laid_over, load, member, patched, plugins, read, resolve
 from firebox.events import Around, Asked, Events, Next, Off, Told, answered
 from firebox.group import GroupConfig, GroupOf
-from firebox.kernel import GRACE, Clash, Cycle, Group, Kernel, NothingToRun, NotProvided, Unmet
+from firebox.kernel import GRACE, Clash, Cycle, Group, Kernel, NoSuchPlugin, NothingToRun, NotProvided, Standing, State, Taken, Unmet
 from firebox.plugin import Context, NotDeclared, Plugin, PluginConfig
 
 __all__ = [
-    "Around", "Asked", "BadEntry", "Clash", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Kernel", "Next", "NotDeclared", "NotProvided", "NothingToRun", "Off", "Plugin", "PluginConfig", "Told", "Unmet",
+    "Around", "Asked", "BadEntry", "Clash", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Kernel", "Next", "NoSuchPlugin", "NotDeclared", "NotProvided", "NothingToRun", "Off", "Plugin", "PluginConfig", "Standing", "State", "Taken", "Told", "Unmet",
     "answered", "beside", "laid_over", "load", "member", "patched", "plugins", "read", "resolve",
 ]

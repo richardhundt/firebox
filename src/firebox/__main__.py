@@ -5,24 +5,30 @@
     python -m firebox run firebox.yml --patch local.yml
 
 ``run`` writes what the plugins log to the standard error, from the level
-``--log`` up: ``info`` when none is given.  The commands are Typer's.
+``--log`` up: ``info`` when none is given.  When a task ignores
+cancellation, ``run`` ends the process itself with status 1 after everything
+else is unmounted.  The commands are Typer's.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
+import traceback
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, NoReturn
 
 import typer
+import yaml
 
 from firebox.config import load, plugins
-from firebox.group import GroupOf
+from firebox.group import GroupConfig
 from firebox.kernel import GRACE, Group, Kernel
+from firebox.plugin import Plugin
 
 PROGRAM = "python -m firebox"
 ERRORS = (OSError, LookupError, ValueError, RuntimeError)
@@ -51,24 +57,41 @@ def kernel_of(file: str | Path, patches: Sequence[str | Path], grace: float = GR
     return Kernel(plugins(load(file, *patches)), root=Path(file).resolve().parent, grace=grace)
 
 
+def settings(plugin: Plugin[Any]) -> list[str]:
+    """The settings of *plugin* as indented YAML lines, as the plugin's
+    settings class validated them.  A setting that is ``None`` is left
+    out, and so are the entries of a group, which ``planned`` prints as
+    plugins of their own.  A secret that is declared as a Pydantic
+    ``SecretStr`` is masked."""
+    shown = plugin.config.model_dump(mode="json", exclude_none=True, exclude={"entries"} if isinstance(plugin.config, GroupConfig) else None)
+    if len(shown) == 0:
+        return []
+    text = yaml.safe_dump(shown, sort_keys=False, default_flow_style=False, allow_unicode=True)
+    return [f"    {line}" for line in text.splitlines()]
+
+
 def planned(group: Group) -> list[str]:
     """A line for each plugin of *group* in the order of mounting, with
-    what it needs and provides; under a plugin that mounts a group of
-    entries, the same for those, each by its id with the group's name."""
+    what it needs and provides, and its settings under it.  Under a
+    plugin that declares a group, the same for the plugins of that
+    group, each by its id with the group's name."""
     lines: list[str] = []
     for id in group.order():
         plugin = group.plugins[id]
         needs = ", ".join(one.__name__ for one in plugin.needed(group.root)) or "nothing"
         provides = ", ".join(one.__name__ for one in plugin.provides) or "nothing"
         lines.append(f"{group.path(id)}: {type(plugin).__name__}, needs {needs}, provides {provides}")
-        if isinstance(plugin, GroupOf):
-            lines += planned(Group(plugin.plugins(group.root), root=plugin.within(group.root), above=group, name=group.path(id)))
+        lines += settings(plugin)
+        declared = plugin.declared_group(group.root)
+        if declared is not None:
+            inner, root = declared
+            lines += planned(Group(inner, root=root, above=group, name=group.path(id)))
     return lines
 
 
 @app.command()
 def plan(file: File, patch: Patches = None, grace: Grace = GRACE) -> None:
-    """Print the plugins in the order of mounting, with what each needs and provides."""
+    """Print the plugins in the order of mounting, with what each needs and provides, and its settings."""
     for line in planned(kernel_of(file, patch or [], grace)):
         print(line)
 
@@ -84,11 +107,44 @@ def run(
     kernel = kernel_of(file, patch or [], grace)
     # Does nothing when the program that calls this has set up its logging already.
     logging.basicConfig(level=log.value.upper(), format="%(levelname)s %(name)s: %(message)s")
+    # ``asyncio.run`` is not used here, because it closes the event loop on
+    # the way out, and closing waits for every task without a time limit.
+    runner = asyncio.Runner()
+    error: Exception | None = None
     try:
-        asyncio.run(kernel.run())
+        runner.run(kernel.run())
     except KeyboardInterrupt:
         # Stopped from the keyboard: everything was unmounted on the way out, and that is how a deployment is stopped.
-        return
+        pass
+    except Exception as raised:
+        error = raised
+    left = kernel.left()
+    if len(left) > 0:
+        exit_with_tasks_left(left, error)
+    runner.close()
+    if error is not None:
+        raise error
+
+
+def exit_with_tasks_left(left: Sequence[str], error: Exception | None) -> NoReturn:
+    """End the process at once with status 1, because the tasks named in
+    *left* ignored cancellation and are still running.
+
+    Everything else is already unmounted.  Closing the event loop would
+    wait for those tasks without a time limit, so the process ends with
+    ``os._exit``, which skips the interpreter's normal shutdown: no
+    ``atexit`` handler runs and no other thread is joined.  The log and
+    the standard streams are flushed first, and an *error* that ``run``
+    raised is written as ``main`` would have written it."""
+    if isinstance(error, ERRORS):
+        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+    elif error is not None:
+        traceback.print_exception(error)
+    print(f"{PROGRAM}: ending the process, because these tasks did not end when they were cancelled: {', '.join(left)}", file=sys.stderr)
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(1)
 
 
 def main(arguments: Sequence[str] | None = None) -> int:

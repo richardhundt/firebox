@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+- Plugins have a lifecycle while the kernel runs. `Group.add`, `Group.remove` and `Group.replace` change the plugins of a running group, and the plugins that depend on a changed plugin are unmounted and mounted again by the kernel. Each plugin is `pending`, `active` or `failed`, and `Group.states()` reports it. `ctx.home` is the group that a plugin is in.
+- A plugin of a group now waits for a service that is mounted after its group. Before, its `ctx.get` raised `NotProvided`.
+- A `mount` that raises after the start marks the plugin as failed and leaves the rest running. At a start it still stops the start.
+- `Kernel.run` does not stop for a task that the kernel itself ended.
+- `python -m firebox plan` prints each plugin's settings under it, so it shows what a patch changed (#1).
+- A start checks every group that a `group` entry declares before it mounts anything. Before, a clash or a cycle inside a group was raised when that group mounted, after other plugins had been mounted (#2). A plugin of your own can declare its group with `Plugin.declared_group`.
+- `python -m firebox run` now ends the process itself, with status 1, when a task ignores cancellation. Before, the process waited for that task without a time limit after everything else was unmounted.
+- `Kernel.left()` names the tasks that the kernel left behind and that are still running, for a program that runs a kernel itself.
+- The reference, `docs/kernel.md`, is revised throughout so that each sentence names who does what. Its "Design choices" section is now a list.
+- Four statements in the README and the reference are corrected to what the code does: when a deployment is rejected, what happens to a task that ignores cancellation, what `plan` prints, and which code resolves a path in a plugin's settings.
+
 ## 0.1.1
 
 Documents only: the code is the same as 0.1.0.

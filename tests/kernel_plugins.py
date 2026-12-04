@@ -56,6 +56,42 @@ class StorePlugin(Plugin[StoreConfig]):
         ctx.defer(lambda: EVENTS.append(f"{ctx.id} unmounted"))
 
 
+class StubbornPlugin(Plugin):
+    """Its task ignores every cancellation, so it never ends."""
+
+    async def mount(self, ctx: Context) -> None:
+        async def run() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    pass
+
+        ctx.spawn(run)
+        ctx.defer(lambda: print(f"{ctx.id} unmounted", flush=True))
+
+
+class BriefPlugin(Plugin):
+    """Its task ends at once, which makes ``run`` stop the kernel."""
+
+    async def mount(self, ctx: Context) -> None:
+        async def run() -> None:
+            await asyncio.sleep(0)
+
+        ctx.spawn(run)
+        ctx.defer(lambda: print(f"{ctx.id} unmounted", flush=True))
+
+
+class FailingPlugin(Plugin):
+    """Its task raises at once, which makes ``run`` stop the kernel and report the error."""
+
+    async def mount(self, ctx: Context) -> None:
+        async def run() -> None:
+            raise ValueError("broken")
+
+        ctx.spawn(run)
+
+
 class DeskPlugin(Plugin):
     needs = (Store,)
     provides = (Desk,)

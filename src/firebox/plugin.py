@@ -86,6 +86,14 @@ class Plugin[C: PluginConfig = PluginConfig]:
         a group needs what the plugins of its group need from above."""
         return self.needs
 
+    def declared_group(self, root: Path) -> tuple[Mapping[str, Plugin[Any]], Path] | None:
+        """The plugins of the group that this plugin mounts, and the
+        group's root, when both are known before the plugin is mounted
+        with *root*.  The kernel checks such a group before it mounts
+        anything, and ``plan`` prints it.  ``None`` for a plugin that
+        mounts no group, or that builds its group in ``mount``."""
+        return None
+
     async def mount(self, ctx: Context) -> None:
         """Take what is needed from *ctx*, and register what this plugin
         adds through it."""
@@ -103,9 +111,14 @@ class Context:
     plugin is unmounted.
     """
 
-    def __init__(self, group: Group, id: str, plugin: Plugin[Any]) -> None:
+    def __init__(self, group: Group, id: str, plugin: Plugin[Any], committed: Mapping[type, object] | None = None) -> None:
         self._group = group
         self._plugin = plugin
+        self._committed: Mapping[type, object] = committed if committed is not None else {}
+        """The services that the plugin was mounted against.  ``get``
+        returns these for as long as the plugin is mounted, its unmounting
+        included, even when another plugin has come to provide a service
+        since."""
         self._stack = AsyncExitStack()
         self.id = id
         """The id of the entry that mounted this plugin."""
@@ -124,19 +137,28 @@ class Context:
         own group, or else of the nearest group above."""
         if service not in self._plugin.needed(self.root):
             raise NotDeclared(f"'{self.name}' asks for {service.__name__} and does not say that it needs it")
+        if service in self._committed:
+            return cast(T, self._committed[service])
         return self._group.get(service)
 
     def provide[T](self, service: type[T], it: T) -> None:
         """Give *it* as the service, until this plugin is unmounted."""
         if service not in self._plugin.provides:
             raise NotDeclared(f"'{self.name}' provides {service.__name__} and does not say that it provides it")
-        self._stack.callback(self._group.offer(service, it, self.name))
+        self._stack.callback(self._group.offer(service, it, self.name, self.id))
 
     async def enter[T](self, managed: AbstractAsyncContextManager[T] | AbstractContextManager[T]) -> T:
         """Enter *managed*, and leave it when this plugin is unmounted."""
         if isinstance(managed, AbstractAsyncContextManager):
             return await self._stack.enter_async_context(managed)
         return self._stack.enter_context(managed)
+
+    @property
+    def home(self) -> Group:
+        """The group that this plugin is in.  A plugin that manages the
+        plugins beside it adds, removes and replaces them here while the
+        group runs (``Group.add``, ``Group.remove``, ``Group.replace``)."""
+        return self._group
 
     @property
     def events(self) -> Events:
@@ -185,7 +207,7 @@ class Context:
         there, whatever the order of the plugins.  What it does through
         this context then is undone at unmount like the rest, and a call
         that fails is as a mount that fails: nothing starts."""
-        self._group.when_ready(call)
+        self._group.when_ready(call, self)
 
     def spawn(self, run: Callable[[], Coroutine[Any, Any, None]], *, stop: Callable[[], object] | None = None) -> None:
         """Run the coroutine of *run* as a task, once every plugin is

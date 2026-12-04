@@ -24,6 +24,7 @@ themselves, so that it is mounted after whatever provides that above.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,9 @@ class GroupOf[C: GroupConfig = GroupConfig](Plugin[C]):
         own = {service for plugin in inner.values() for service in plugin.provides}
         needs = [service for plugin in inner.values() for service in plugin.needed(self.within(root))]
         return tuple(dict.fromkeys(service for service in needs if service not in own))
+
+    def declared_group(self, root: Path) -> tuple[Mapping[str, Plugin[Any]], Path]:
+        return self.plugins(root), self.within(root)
 
     async def mount(self, ctx: Context) -> None:
         self.group = await ctx.group(self.plugins(ctx.root), root=self.within(ctx.root))

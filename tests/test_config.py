@@ -1,7 +1,10 @@
-"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-7)."""
+"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-8)."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -152,7 +155,18 @@ def test_config_6_the_commands_plan_and_run(tmp_path: Path, capsys: pytest.Captu
     # Listed with the one that needs the other first.
     root = written(tmp_path, "firebox.yml", "- id: desk\n  name: kernel_plugins:DeskPlugin\n- id: store\n  name: kernel_plugins:StorePlugin\n")
     assert main(["plan", str(root)]) == 0
-    assert capsys.readouterr().out.splitlines() == ["store: StorePlugin, needs nothing, provides Store", "desk: DeskPlugin, needs Store, provides Desk"]
+    # Each plugin's settings are printed under it, as its settings class validated them.  A plugin without settings has none.
+    assert capsys.readouterr().out.splitlines() == [
+        "store: StorePlugin, needs nothing, provides Store",
+        "    path: store.db",
+        "    cache: {}",
+        "    tags: []",
+        "desk: DeskPlugin, needs Store, provides Desk",
+    ]
+    # So ``plan`` shows what a patch changed.
+    moved = written(tmp_path, "moved.yml", "- id: store\n  config: {path: moved.db, tags: [a, b]}\n")
+    assert main(["plan", str(root), "--patch", str(moved)]) == 0
+    assert capsys.readouterr().out.splitlines()[1:6] == ["    path: moved.db", "    cache: {}", "    tags:", "    - a", "    - b"]
     patch = written(tmp_path, "off.yml", "- id: store\n  disabled: true\n")
     assert main(["plan", str(root), "--patch", str(patch)]) == 1 and "Unmet: 'desk' needs Store" in capsys.readouterr().err
     # Neither plugin has a task, so there is nothing to run: it is said, and everything is unmounted.
@@ -175,3 +189,26 @@ async def test_config_7_a_path_in_the_settings_is_taken_from_the_directory_of_th
     # The grace of the command is the kernel's; with none given it is ten seconds.
     assert kernel.grace == GRACE == 10.0 and kernel_of("../deployment/firebox.yml", [], 2.5).grace == 2.5
     assert main(["plan", "../deployment/firebox.yml", "--grace", "2.5"]) == 0
+
+
+def test_config_8_run_ends_the_process_when_a_task_ignores_cancellation(tmp_path: Path) -> None:
+    here = Path(__file__).parent
+    environment = os.environ | {"PYTHONPATH": os.pathsep.join([str(here.parent / "src"), str(here)])}
+
+    def run(text: str) -> subprocess.CompletedProcess[str]:
+        root = written(tmp_path, "firebox.yml", text)
+        # Without the exit the process would wait for the stubborn task for ever: the time limit makes that a failure.
+        return subprocess.run([sys.executable, "-m", "firebox", "run", str(root), "--grace", "0.1"], env=environment, capture_output=True, text=True, timeout=30)
+
+    ended = run("- id: stubborn\n  name: kernel_plugins:StubbornPlugin\n- id: brief\n  name: kernel_plugins:BriefPlugin\n")
+    assert ended.returncode == 1
+    # Everything was unmounted first, and the command says why it ends the process.
+    assert ended.stdout.splitlines() == ["brief unmounted", "stubborn unmounted"]
+    assert "the task of 'stubborn' did not end when it was cancelled" in ended.stderr
+    assert ended.stderr.splitlines()[-1] == "python -m firebox: ending the process, because these tasks did not end when they were cancelled: stubborn"
+    # An error that stopped the kernel is still reported, before that line.
+    failed = run("- id: stubborn\n  name: kernel_plugins:StubbornPlugin\n- id: failing\n  name: kernel_plugins:FailingPlugin\n")
+    assert failed.returncode == 1 and failed.stderr.splitlines()[-2:] == [
+        "ValueError: broken",
+        "python -m firebox: ending the process, because these tasks did not end when they were cancelled: stubborn",
+    ]

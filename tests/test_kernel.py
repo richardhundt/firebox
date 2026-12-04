@@ -239,6 +239,7 @@ async def test_kernel_8_a_task_that_does_not_end_when_it_is_asked_is_cancelled_a
         async with asyncio.timeout(5):
             async with kernel:
                 await asyncio.sleep(0)
+                [stubborn] = [task for task in kernel.tasks() if task.get_name() == "stubborn"]
         took = time.monotonic() - began
     # Each was given the grace and no more, and the plugin that was mounted first is unmounted all the same.
     assert 0.1 <= took < 1.0
@@ -250,6 +251,11 @@ async def test_kernel_8_a_task_that_does_not_end_when_it_is_asked_is_cancelled_a
         ("WARNING", "the task of 'hangs' did not end within 0.05 seconds of being asked to: it is cancelled"),
         ("WARNING", "the task of 'slow' did not end within 0.05 seconds of being asked to: it is cancelled"),
     ]
+    # The kernel names the task that it left running, until that task ends.
+    assert kernel.left() == ["stubborn"]
+    stubborn.cancel()
+    await asyncio.wait({stubborn})
+    assert kernel.left() == []
 
 
 async def test_kernel_9_a_plugin_is_told_when_every_plugin_is_mounted_before_any_task_starts() -> None:

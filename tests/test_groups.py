@@ -168,9 +168,12 @@ async def test_kernel_18_what_a_group_provides_is_its_own(caplog: pytest.LogCapt
     with pytest.raises(Unmet, match="'acme/x' needs Bell, and no plugin of its group or of a group above provides it"):
         await failing.start()
     assert TRACE == ["store mounted", "store unmounted"] and failing.groups() == []
-    # What is provided above by a plugin that is not mounted yet is not there: the owner says what its group needs, to be mounted after it.
-    with pytest.raises(NotProvided, match="no mounted plugin provides Store"):
-        await Kernel({"tenants": Owner({"acme": {"desk": HasDesk()}}), "store": HasStore()}).start()
+    # A plugin of a group waits for a service that a plugin above provides later, and is mounted once the service is there (KERNEL-22).
+    TRACE.clear()
+    waiting = Owner({"acme": {"desk": HasDesk()}})
+    async with Kernel({"tenants": waiting, "store": HasStore()}):
+        assert waiting.groups["acme"].get(Desk).store.path == "store"
+    assert TRACE[:3] == ["tenants mounted", "store mounted", "acme/desk mounted on store"]
 
     # A plugin of a group is held to what it says, by its name with the group's.
     class Takes(Plugin):
@@ -326,15 +329,38 @@ def test_kernel_21_the_plugin_group_mounts_a_list_of_entries_with_services_of_th
     assert main(["plan", str(tmp_path / "firebox.yml")]) == 0
     assert capsys.readouterr().out.splitlines() == [
         "acme: GroupOf, needs nothing, provides nothing",
+        "    include: tenant.yml",
+        "    root: tenants/acme",
         "acme/store: StorePlugin, needs nothing, provides Store",
+        "    path: data.db",
+        "    cache: {}",
+        "    tags:",
+        "    - a",
         "acme/desk: DeskPlugin, needs Store, provides Desk",
         "globex: GroupOf, needs nothing, provides nothing",
+        "    include: tenant.yml",
+        "    root: tenants/globex",
         "globex/store: StorePlugin, needs nothing, provides Store",
+        "    path: other.db",
+        "    cache: {}",
+        "    tags:",
+        "    - a",
         "globex/desk: DeskPlugin, needs Store, provides Desk",
         "store: StorePlugin, needs nothing, provides Store",
+        "    path: top.db",
+        "    cache: {}",
+        "    tags: []",
         "shared: GroupOf, needs Store, provides nothing",
         "shared/desk: DeskPlugin, needs Store, provides Desk",
     ]
+
+    # A clash inside a ``group`` entry is found before the kernel mounts anything, also when the group is listed last.
+    EVENTS.clear()
+    twice = [{"id": one, "name": "kernel_plugins:StorePlugin"} for one in ("a", "b")]
+    clashing = Kernel(plugins([Entry(id="first", name="kernel_plugins:StorePlugin"), Entry(id="outer", name="group", config={"entries": [{"id": "inner", "name": "group", "config": {"entries": twice}}]})]), root=tmp_path)
+    with pytest.raises(Clash, match="'outer/inner/a' and 'outer/inner/b' both provide Store"):
+        asyncio.run(clashing.start())
+    assert EVENTS == []
     # An entry of a group that is wrong starts nothing: it is said when the order is found.
     wrong = plugins([Entry(id="acme", name="group", config={"entries": [{"id": "store", "name": "kernel_plugins:StorePlugin", "config": {"colour": "red"}}]})])
     with pytest.raises(BadEntry, match="the settings of 'store' .* do not fit"):
