@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- A service can be made for each consumer: `ctx.provide(Service, factory=make)`. The factory receives the consuming plugin's name, the settings of its scope and a way to register cleanup. `ctx.intercept(Service, settings)` attaches settings to a service for a group and the groups below. The event `Providing` is around the handing over of a service, so a plugin can wrap a service that it does not own (#9).
+- `ctx.provide` checks that the object is an instance of the service type, which can be a class or a runtime-checkable protocol, and raises `WrongService` otherwise.
+- A plugin can provide a service after its `mount` and withdraw it while it stays mounted: `ctx.later`, and the `Provision` that `ctx.provide` now returns (#6).
+- The kernel fires `PluginChanged`, `PluginRemoved` and `PluginFailed`. A task that ends with an error fails its plugin. When no listener takes responsibility, `Kernel.run` ends with the error, now for the task of any plugin and not only for a task from the start. `Group.fail` ends a run with an error (#8).
+- `Events.serial(event, nearest=True)` asks the group where the event is fired first, and then the groups above.
+- The `supervisor` plugin restarts failed plugins by a policy, and a plugin asks for a restart with `RestartWanted` (#5).
+- `Group.apply` makes a new set of plugins the plugins of a running group, and `python -m firebox run` applies the deployment file again on `SIGHUP` (#3). A plugin that overrides `Plugin.reconfigure` takes new settings without being replaced (#7).
+
 ## 0.2.0
 
 - Plugins have a lifecycle while the kernel runs. `Group.add`, `Group.remove` and `Group.replace` change the plugins of a running group, and the plugins that depend on a changed plugin are unmounted and mounted again by the kernel. Each plugin is `pending`, `active` or `failed`, and `Group.states()` reports it. `ctx.home` is the group that a plugin is in.

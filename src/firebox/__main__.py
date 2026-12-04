@@ -5,7 +5,8 @@
     python -m firebox run firebox.yml --patch local.yml
 
 ``run`` writes what the plugins log to the standard error, from the level
-``--log`` up: ``info`` when none is given.  When a task ignores
+``--log`` up: ``info`` when none is given.  On ``SIGHUP``, ``run`` reads the
+deployment file again and applies it to the running kernel.  When a task ignores
 cancellation, ``run`` ends the process itself with status 1 after everything
 else is unmounted.  The commands are Typer's.
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 import sys
 import traceback
 from collections.abc import Sequence
@@ -31,6 +33,7 @@ from firebox.kernel import GRACE, Group, Kernel
 from firebox.plugin import Plugin
 
 PROGRAM = "python -m firebox"
+logger = logging.getLogger("firebox")
 ERRORS = (OSError, LookupError, ValueError, RuntimeError)
 """What a command says in one line and ends with 1 for."""
 
@@ -109,10 +112,39 @@ def run(
     logging.basicConfig(level=log.value.upper(), format="%(levelname)s %(name)s: %(message)s")
     # ``asyncio.run`` is not used here, because it closes the event loop on
     # the way out, and closing waits for every task without a time limit.
+    async def reload() -> None:
+        # The deployment file is read again and applied to the running kernel.  A file that is wrong changes nothing.
+        try:
+            applied = await kernel.apply(plugins(load(file, *(patch or []))))
+        except Exception as raised:
+            logger.error("the deployment file was not applied: %s: %s", type(raised).__name__, raised)
+            return
+        parts = [f"{word} {', '.join(ids)}" for word, ids in (("added", applied.added), ("removed", applied.removed), ("replaced", applied.replaced), ("updated", applied.updated)) if ids]
+        logger.info("the deployment file was applied: %s", "; ".join(parts) or "nothing changed")
+
+    async def serve() -> None:
+        reloads: set[asyncio.Task[None]] = set()
+
+        def reloaded() -> None:
+            task = asyncio.get_running_loop().create_task(reload())
+            reloads.add(task)
+            task.add_done_callback(reloads.discard)
+
+        hangup = getattr(signal, "SIGHUP", None)
+        if hangup is not None:
+            asyncio.get_running_loop().add_signal_handler(hangup, reloaded)
+        try:
+            await kernel.run()
+        finally:
+            if hangup is not None:
+                asyncio.get_running_loop().remove_signal_handler(hangup)
+            for task in list(reloads):
+                task.cancel()
+
     runner = asyncio.Runner()
     error: Exception | None = None
     try:
-        runner.run(kernel.run())
+        runner.run(serve())
     except KeyboardInterrupt:
         # Stopped from the keyboard: everything was unmounted on the way out, and that is how a deployment is stopped.
         pass

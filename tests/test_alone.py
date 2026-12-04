@@ -25,4 +25,4 @@ def test_firebox_imports_nothing_that_is_built_on_it() -> None:
                     wrong.append(f"{file.name} imports {name}")
     assert wrong == []
     # Only the module that runs it from a shell has the commands.
-    assert sorted(file.name for file in SOURCE.glob("*.py")) == ["__init__.py", "__main__.py", "config.py", "events.py", "group.py", "kernel.py", "plugin.py"]
+    assert sorted(file.name for file in SOURCE.glob("*.py")) == ["__init__.py", "__main__.py", "config.py", "events.py", "group.py", "kernel.py", "plugin.py", "supervisor.py"]

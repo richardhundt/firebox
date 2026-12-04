@@ -5,7 +5,7 @@ Firebox is a plugin microkernel for Python applications inspired by [Cordis](htt
 - **Temporal composability (revertible effects).** When a plugin is disabled or unmounted, the changes it made (event listeners, services, started servers, opened connections) are undone in reverse order, so the application returns to its prior state with no leftover leaks.
 - **Spatial composability (reactive coeffects).** Plugins compose in scoped groups: a plugin reaches only the services it declared, in its own group or an ancestor; sibling groups never see each other, and whole groups mount and unmount while the application runs — one tenant's stack, a REST server brought up and taken down, a component replaced without downtime.
 
-The kernel is about 1,800 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
+The kernel is about 2,500 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
 
 # Everything is a Plugin
 
@@ -117,7 +117,10 @@ A plugin is a subclass of `Plugin` with `needs` and `provides` on the class and 
 | | |
 |---|---|
 | `ctx.get(Service)` | Retrieve a service the plugin declared, from its own group or the nearest group above. |
-| `ctx.provide(Service, value)` | Register a service the plugin declared, until it unmounts. |
+| `ctx.provide(Service, value)` | Register a service the plugin declared, until it unmounts. Every consumer gets `value`. |
+| `ctx.provide(Service, factory=make)` | Register a factory: each consumer gets an object of its own, made for it. |
+| `ctx.later(Service)` | Say that a declared service is provided after `mount`. |
+| `ctx.intercept(Service, settings)` | Attach settings to the use of a service in the plugin's group and below. A factory receives them. |
 | `await ctx.enter(cm)` | Enter a sync or async context manager; exit it at unmount. |
 | `ctx.defer(fn)` | Call a function (sync or async) at unmount. |
 | `ctx.ready(fn)` | Register a callback that runs after every plugin has mounted, before tasks start. Use it for work that depends on other plugins' registrations. |
@@ -177,7 +180,21 @@ await kernel.replace("store", Store2())   # the plugins that need the store are 
 await kernel.remove("tap")
 ```
 
-Each plugin is `pending`, `active` or `failed`. The kernel mounts a pending plugin when the services it needs are provided, and unmounts an active plugin, after the plugins that depend on it, when one of those services goes away. A `mount` that raises in a running deployment marks that plugin as failed and leaves the rest running. `kernel.states()` reports the state of every plugin. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#changing-a-running-group) for the rules.
+Each plugin is `pending`, `active` or `failed`. The kernel mounts a pending plugin when the services it needs are provided, and unmounts an active plugin, after the plugins that depend on it, when one of those services goes away. A `mount` that raises in a running deployment marks that plugin as failed and leaves the rest running. `kernel.states()` reports the state of every plugin. `await kernel.apply(plugins)` makes a whole new set of plugins the running one with as little change as that takes, and `python -m firebox run` does this with the deployment file when it receives `SIGHUP`. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#changing-a-running-group) for the rules.
+
+## Services, failures and supervision
+
+A service type is a class or a `typing.Protocol`, so a plugin can depend on an interface. A provider gives every consumer one object, or makes one for each consumer through a factory that knows who asks and which settings its scope attached with `ctx.intercept`. A plugin can wrap a service that it does not own by listening to the event `Providing`. A provider can withdraw its service and provide it again while it stays mounted, and the plugins that need it follow.
+
+When a plugin fails in a running deployment, the kernel unmounts it and asks who takes responsibility, the nearest group first. The built-in `supervisor` plugin answers and restarts the plugin by a policy:
+
+```yaml
+- id: supervisor
+  name: supervisor
+  config: {restarts: 3, within: 60, give_up: stop}
+```
+
+Without a supervisor, a task that ends with an error stops the deployment with that error. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#services) for both.
 
 ## The deployment file
 
@@ -191,7 +208,7 @@ Convention: `config` should reference secrets by environment variable or file pa
 
 - It is not a sandbox. A plugin runs with full access to the process, and nothing restricts what it reads or changes.
 - A plugin that is replaced or mounted again starts from nothing: its in-memory state is lost.
-- It does not restart a failed plugin by itself, and it does not apply a changed deployment file to a running deployment.
+- A factory, a setting and a wrapper reach a plugin when it is mounted. A running plugin keeps the object it has until it is replaced.
 - A patch can add and override config keys, not remove them.
 - `run` waits for the tasks that exist when the kernel has started; a task spawned by a group mounted later is not waited on.
 - It does not check that a plugin is compatible with this version of firebox.

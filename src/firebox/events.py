@@ -189,6 +189,11 @@ class Events:
         here; then the ones below."""
         return [*self._up(kind), *self._own(kind), *self._down(kind)]
 
+    def nearest(self, kind: type) -> list[Callable[..., Any]]:
+        """The listeners of *kind* here, and then those of each group
+        above, the nearest group first.  The groups below are left out."""
+        return [*self._own(kind), *([] if self.above is None else self.above.nearest(kind))]
+
     def _own(self, kind: type) -> list[Callable[..., Any]]:
         return list(self._listeners.get(kind, ()))
 
@@ -267,12 +272,13 @@ class Events:
 
     # -- asking ------------------------------------------------------------------------
 
-    async def serial[R](self, event: Asked[R]) -> R | None:
+    async def serial[R](self, event: Asked[R], *, nearest: bool = False) -> R | None:
         """Ask each listener of *event* in order, awaiting what it
         returns, until one answers: its answer, or ``None`` when none
         did.  The listeners after it are not asked."""
         self._fired(event, Asked, "serial")
-        for listener in self.listeners(type(event)):
+        # With *nearest*, the listeners here are asked first, then those of each group above, and none below.
+        for listener in self.nearest(type(event)) if nearest else self.listeners(type(event)):
             given = listener(event)
             if inspect.isawaitable(given):
                 given = await given

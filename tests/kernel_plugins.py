@@ -56,6 +56,30 @@ class StorePlugin(Plugin[StoreConfig]):
         ctx.defer(lambda: EVENTS.append(f"{ctx.id} unmounted"))
 
 
+class SaysConfig(PluginConfig):
+    word: str = ""
+    file: str = ""
+
+
+class SaysPlugin(Plugin[SaysConfig]):
+    """Writes a line into the file of its settings when it is mounted and
+    when it is unmounted, and has a task that runs until it is stopped."""
+
+    async def mount(self, ctx: Context) -> None:
+        ended = asyncio.Event()
+
+        def write(line: str) -> None:
+            with open(self.config.file, "a", encoding="utf-8") as file:
+                file.write(line + "\n")
+
+        async def run() -> None:
+            await ended.wait()
+
+        write(f"{ctx.id} says {self.config.word}")
+        ctx.spawn(run, stop=ended.set)
+        ctx.defer(lambda: write(f"{ctx.id} unmounted"))
+
+
 class StubbornPlugin(Plugin):
     """Its task ignores every cancellation, so it never ends."""
 

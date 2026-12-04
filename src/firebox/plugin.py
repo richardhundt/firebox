@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack
 from pathlib import Path
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast, get_args, get_origin, overload
 
 from pydantic import BaseModel, ConfigDict
@@ -35,6 +36,93 @@ if TYPE_CHECKING:
 class NotDeclared(LookupError):
     """A plugin asked for a service that it does not say it needs, or
     provided one that it does not say it provides."""
+
+
+class WrongService(TypeError):
+    """A plugin provided a value that is not an instance of the service's type."""
+
+
+class Consumer:
+    """The plugin that a factory makes a service for.
+
+    ``name`` is the plugin's name with the names of its groups.
+    ``settings`` are the settings that ``Context.intercept`` attached to
+    the service in the plugin's group and in the groups above, merged
+    from the top-level group down, so that the nearest group wins.
+    ``defer`` registers a function that the kernel calls when the
+    consuming plugin is unmounted, after the plugin's own undos, so that
+    the factory can release what it made for this plugin."""
+
+    def __init__(self, name: str, settings: Mapping[str, Any], defer: Callable[[Callable[[], object]], None]) -> None:
+        self.name = name
+        self.settings = settings
+        self.defer = defer
+
+
+@dataclass(frozen=True)
+class Providing(Around[Any]):
+    """The kernel is handing a service to a plugin that it mounts.
+
+    The kernel fires this event once for each service that the plugin
+    needs.  A listener receives the event and ``next``.  ``await next()``
+    returns the object that the plugin would get, and what the listener
+    returns is what the plugin gets: the same object, or a wrapper
+    around it.  The result must be an instance of ``service``.
+
+    A listener reaches the plugins that are mounted after it is
+    registered.  A plugin that is already mounted keeps the object it
+    has, until it is replaced."""
+
+    service: type
+    consumer: str
+    """The name of the plugin that receives the service."""
+
+
+NOTHING: Any = object()
+"""Stands for an argument that was not given."""
+
+
+class Provision[T]:
+    """A service that a plugin provides, as the plugin holds it.
+
+    ``Context.provide`` and ``Context.later`` return one.  With it a
+    plugin withdraws its service while it stays mounted, and provides
+    it again:
+
+        await provision.withdraw()        # the plugins that need it are unmounted first
+        await provision.provide(store)    # and mounted again
+    """
+
+    def __init__(self, ctx: Context, service: type[T], take: Callable[[], None] | None) -> None:
+        self._ctx = ctx
+        self._service = service
+        self._take = take
+
+    @property
+    def provided(self) -> bool:
+        """Whether the service is provided now."""
+        return self._take is not None
+
+    async def provide(self, it: Any = NOTHING, *, factory: Callable[[Consumer], Any] | None = None) -> None:
+        """Provide the service now, as an object or through a factory.
+        The kernel then mounts the plugins that were waiting for it."""
+        if (it is NOTHING) == (factory is None):
+            raise TypeError(f"'{self._ctx.name}' must provide {self._service.__name__} as an object or as a factory, and not both")
+        self._take = await self._ctx._group._supply(self._service, it, self._ctx.name, self._ctx.id, factory)
+
+    async def withdraw(self) -> None:
+        """Stop providing the service.  The kernel first unmounts the
+        plugins that need it, which become pending, so that they can
+        still use the service while they are unmounted.  Withdrawing a
+        service that is not provided does nothing."""
+        take, self._take = self._take, None
+        if take is not None:
+            await self._ctx._group._withdraw(self._service, take)
+
+    def _drop(self) -> None:
+        take, self._take = self._take, None
+        if take is not None:
+            take()
 
 
 class PluginConfig(BaseModel):
@@ -85,6 +173,15 @@ class Plugin[C: PluginConfig = PluginConfig]:
         for a plugin whose needs follow from its settings: one that mounts
         a group needs what the plugins of its group need from above."""
         return self.needs
+
+    async def reconfigure(self, config: C) -> bool:
+        """Take new settings while the plugin stays mounted, and return
+        ``True`` when the plugin has taken them.  The kernel calls this
+        when ``Group.apply`` finds the plugin with other settings, and
+        then sets ``self.config`` to *config*.  The default returns
+        ``False``: the kernel replaces the plugin with one that is built
+        from the new settings."""
+        return False
 
     def declared_group(self, root: Path) -> tuple[Mapping[str, Plugin[Any]], Path] | None:
         """The plugins of the group that this plugin mounts, and the
@@ -141,11 +238,60 @@ class Context:
             return cast(T, self._committed[service])
         return self._group.get(service)
 
-    def provide[T](self, service: type[T], it: T) -> None:
-        """Give *it* as the service, until this plugin is unmounted."""
+    @overload
+    def provide[T](self, service: type[T], it: T) -> Provision[T]: ...
+
+    @overload
+    def provide[T](self, service: type[T], *, factory: Callable[[Consumer], T | Awaitable[T]]) -> Provision[T]: ...
+
+    def provide(self, service: type, it: Any = NOTHING, *, factory: Callable[[Consumer], Any] | None = None) -> Provision[Any]:
+        """Provide the service until this plugin is unmounted, in one of two ways.
+
+        ``provide(Service, it)`` gives one object, *it*, to every plugin
+        that needs the service.
+
+        ``provide(Service, factory=make)`` gives each plugin that needs
+        the service an object of its own.  The kernel calls
+        ``make(consumer)`` when it mounts that plugin; *make* may be a
+        coroutine function.  ``consumer`` says who the plugin is, which
+        settings its scope attached to the service, and how to register
+        cleanup for it (``Consumer``).
+
+        Either way, the object must be an instance of *service*, which
+        may be a class or a runtime-checkable protocol (``WrongService``).
+
+        The result is the ``Provision``, with which the plugin can
+        withdraw the service later and provide it again."""
         if service not in self._plugin.provides:
             raise NotDeclared(f"'{self.name}' provides {service.__name__} and does not say that it provides it")
-        self._stack.callback(self._group.offer(service, it, self.name, self.id))
+        if (it is NOTHING) == (factory is None):
+            raise TypeError(f"'{self.name}' must provide {service.__name__} as an object or as a factory, and not both")
+        provision: Provision[Any] = Provision(self, service, self._group.offer(service, it, self.name, self.id, factory=factory))
+        self._stack.callback(provision._drop)
+        return provision
+
+    def later[T](self, service: type[T]) -> Provision[T]:
+        """Say in ``mount`` that this plugin provides *service* after its
+        ``mount``, and get the ``Provision`` to provide it with.  The
+        plugins that need the service are pending until then.  Without
+        this call, a plugin that declares a service and does not provide
+        it in ``mount`` raises ``NotProvided``."""
+        if service not in self._plugin.provides:
+            raise NotDeclared(f"'{self.name}' provides {service.__name__} and does not say that it provides it")
+        self._group._late(self.id, service)
+        provision: Provision[T] = Provision(self, service, None)
+        self._stack.callback(provision._drop)
+        return provision
+
+    def intercept(self, service: type, settings: Mapping[str, Any]) -> None:
+        """Attach *settings* to the use of *service* by the plugins of
+        this plugin's group and of the groups below it, until this plugin
+        is unmounted.  A factory receives them as ``consumer.settings``.
+
+        Settings reach the plugins that are mounted after this call.  A
+        plugin that is already mounted keeps the object it has, until it
+        is replaced."""
+        self._stack.callback(self._group.intercept(service, settings))
 
     async def enter[T](self, managed: AbstractAsyncContextManager[T] | AbstractContextManager[T]) -> T:
         """Enter *managed*, and leave it when this plugin is unmounted."""

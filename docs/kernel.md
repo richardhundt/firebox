@@ -67,7 +67,10 @@ Firebox has no knowledge of the application that is built on it. To make a libra
 | `Plugin[SomeConfig]` | The type of the plugin's settings: a subclass of `PluginConfig`, which is a Pydantic model. The kernel validates the entry's `config` against it, and raises `BadEntry` for an unknown key. A base class that several plugins share takes a type parameter for the settings, which defaults to the base's own settings class: `class Role[C: RoleConfig = RoleConfig](Plugin[C])`, and then `class Agent(Role[AgentConfig])`. |
 | `async mount(ctx)` | The plugin's one lifecycle method. |
 | `ctx.get(Service)` | Returns a service that the plugin declared in `needs`: the one in its own group, or else the one in the nearest group above. It returns the service that the plugin was mounted against for as long as the plugin is mounted ("Changing a running group"). |
-| `ctx.provide(Service, value)` | Provides a service that the plugin declared in `provides`, until the plugin is unmounted. |
+| `ctx.provide(Service, value)` | Provides a service that the plugin declared in `provides`, until the plugin is unmounted. Every plugin that needs the service gets `value`. The call returns a `Provision` ("Services"). |
+| `ctx.provide(Service, factory=make)` | Provides the service through a factory. Each plugin that needs the service gets an object of its own ("Services"). |
+| `ctx.later(Service)` | Says that the plugin provides a declared service after its `mount`, and returns the `Provision` to provide it with ("Services"). |
+| `ctx.intercept(Service, settings)` | Attaches settings to the use of a service by the plugins of this plugin's group and of the groups below ("Services"). |
 | `await ctx.enter(manager)` | Enters a sync or async context manager, and exits it at unmount. |
 | `ctx.defer(undo)` | Calls a sync or async function at unmount. |
 | `ctx.ready(callback)` | Registers a sync or async callback. The kernel calls it when every plugin is mounted and before any task starts. Use it for work that depends on what other plugins registered. Everything that the callback does through the context is also undone at unmount. |
@@ -141,13 +144,14 @@ The kernel keeps each plugin's state in step with the services that are provided
 - **It unmounts an active plugin when a service that the plugin needs is no longer provided, or is now provided by another plugin.** The plugins that depend on that plugin are unmounted first. The kernel ends the tasks of every plugin that it is about to unmount before it unmounts the first of them. An unmounted plugin becomes pending, so the kernel mounts it again when its services are provided again.
 - **A plugin keeps its services while it is unmounted.** `ctx.get` returns the service that the plugin was mounted against until the plugin's last undo has run, so a plugin can hand a connection back to a provider that is being removed.
 
-Three methods change the plugins of a group. A program calls them on the `Kernel` or on a group that `ctx.group` returned, and a plugin calls them on its own group, `ctx.home`.
+Four methods change the plugins of a group. A program calls them on the `Kernel` or on a group that `ctx.group` returned, and a plugin calls them on its own group, `ctx.home`.
 
 | Method | What it does |
 |---|---|
 | `await group.add(id, plugin)` | Adds a plugin, and returns its state. Before it changes anything, it raises `Taken` for an id that the group already has, and `Clash` or `Cycle` as a start would. A plugin whose service has no provider is added as `pending`. |
 | `await group.remove(id)` | Unmounts a plugin and takes it out of the group, after the kernel has unmounted the plugins that depend on it. Those plugins become pending. |
 | `await group.replace(id, plugin)` | Replaces the plugin under an id. The kernel mounts the dependents again against the new plugin. Replacing a plugin with itself restarts it, and clears a failure. |
+| `await group.apply(plugins)` | Makes a new set of plugins the plugins of the group, with as little change as that takes. It returns what it added, removed, replaced and updated. |
 
 For example, a plugin that logs every charge can be added to a running deployment and removed again:
 
@@ -174,9 +178,117 @@ Two things differ between a start and a change while the group runs:
 
 The same holds for a plugin whose provider was removed: it is pending, and waits until a plugin provides the service again (KERNEL-24).
 
-**No supervisor.** The kernel does not restart a failed plugin. A plugin that reads `group.states()` and calls `replace` can restart failed plugins by any policy.
+**`apply` compares the new plugins with the present ones by id.** It adds a new id and removes an id that is gone. It leaves a plugin of the same class with equal settings alone. It asks a plugin of the same class with other settings to take them in place: the plugin overrides `async reconfigure(config)` and returns `True`. A plugin that does not is replaced, and so is a plugin of another class. `apply` raises `Clash` or `Cycle` for the new set before it changes anything (KERNEL-38, KERNEL-39).
+
+**Restarting failed plugins.** The kernel does not restart a failed plugin by itself. The `supervisor` plugin does, by a policy ("Failures and supervision").
 
 **One change at a time.** The kernel applies one change to the mounted plugins at a time, in the task that asked for it. A second `add`, `remove` or `replace` waits until the first is complete.
+
+## Services
+
+This section says how a service gets from the plugin that provides it to a plugin that needs it.
+
+**A service type is a class or a protocol.** `ctx.provide` checks that the object is an instance of the service type and raises `WrongService` when it is not. A `typing.Protocol` works as a service type, so a plugin can depend on an interface and not on an implementation. The kernel can check a protocol only if it is decorated with `@runtime_checkable`. For a protocol without that decorator, the kernel accepts any object and leaves the check to the type checker.
+
+**One object for everyone, or one for each consumer.** The provider decides:
+
+```python
+ctx.provide(Store, store)             # every plugin that needs a Store gets this object
+ctx.provide(Store, factory=make)      # each plugin that needs a Store gets make(consumer)
+```
+
+The kernel calls the factory when it mounts a plugin that needs the service. The factory can be a coroutine function. It receives one argument, `consumer`, which describes the plugin that the object is for:
+
+| Member of `consumer` | What it is |
+|---|---|
+| `name` | The consuming plugin's name, prefixed with the names of its groups, for example `acme/store`. |
+| `settings` | The settings that `ctx.intercept` attached to this service in the consumer's group and in the groups above. |
+| `defer(undo)` | Registers a function that the kernel calls when the consuming plugin is unmounted, after that plugin's own undos. |
+
+For example, a provider gives each plugin a logger that carries the plugin's name:
+
+```python
+def make(consumer: Consumer) -> Logger:
+    return Logger(consumer.name, level=consumer.settings.get("level", "info"))
+
+ctx.provide(Logger, factory=make)
+```
+
+A consumer does nothing differently: it calls `ctx.get(Logger)`. A service that is made by a factory has no shared object, so `kernel.get(Logger)` raises `NotProvided`.
+
+**Settings for a scope.** `ctx.intercept(Service, settings)` attaches settings to the use of a service. They apply to the plugins of the calling plugin's group and of the groups below it, until the calling plugin is unmounted. The kernel merges the settings from the top-level group down, so the nearest group wins, and a factory receives the result as `consumer.settings`. In the example above, a group could set the log level for its own plugins with `ctx.intercept(Logger, {"level": "debug"})`.
+
+**A hook for wrapping a service.** The kernel fires `Providing`, an `Around` event, each time it hands a service to a plugin. A listener wraps that step: it receives the event and `next`, and it can return another object in place of the service, for example a wrapper that logs every call:
+
+```python
+async def tapped(providing: Providing, next: Next[Providing]) -> object:
+    service = await next()
+    return Logged(service) if providing.service is Store else service
+
+ctx.on(Providing, tapped)
+```
+
+The result must still be an instance of the service type. A hook needs nothing from the provider, so it also works for a service whose author did not plan for it.
+
+**All of this takes effect when a plugin is mounted.** A plugin calls `ctx.get` in its `mount` and keeps the object. A factory, new settings or a new listener of `Providing` therefore reach the plugins that are mounted afterwards. To reach a plugin that is already running, replace it: `await group.replace(id, plugin)` with the same plugin mounts it again.
+
+**A service that comes and goes.** `ctx.provide` returns a `Provision`. With it, a plugin withdraws its service while it stays mounted, and provides it again later:
+
+```python
+self.store = ctx.provide(Store, store)
+
+await self.store.withdraw()           # the plugins that need the store are unmounted first, and wait
+await self.store.provide(store)       # they are mounted again
+```
+
+A plugin whose service is not ready in `mount` calls `ctx.later(Service)` there, and provides the service through the `Provision` that this call returns. The kernel still raises `NotProvided` for a plugin that declares a service and neither provides it in `mount` nor calls `ctx.later`. A forgotten `ctx.provide` is therefore still reported.
+
+## Failures and supervision
+
+**The kernel's own events.** The kernel fires three events on the event bus of the group that the plugin is in:
+
+| Event | Kind | When |
+|---|---|---|
+| `PluginChanged` | `Told` | Whenever a plugin becomes `pending`, `active` or `failed`. The event carries the group, the plugin's id and name, the new state and, for a failure, the error. |
+| `PluginRemoved` | `Told` | Whenever a plugin is taken out of a group. |
+| `PluginFailed` | `Asked[bool]` | Whenever a plugin fails while the kernel runs. The kernel asks who takes responsibility for it. |
+
+A listener of `PluginChanged` or `PluginRemoved` is a plain function. When such a listener raises, the kernel logs the error and goes on.
+
+**A plugin fails while the kernel runs in two ways.** Its `mount` raises, or one of its tasks ends with an error. In both cases the kernel unmounts the plugin, after the plugins that depend on it, and marks it as `failed`. Then it fires `PluginFailed`, with `task` set to `True` for a task.
+
+**The nearest listener is asked first.** The kernel asks the listeners of the plugin's own group first, then those of each group above, and stops at the first listener that answers `True`. That listener takes responsibility for the plugin. A listener inside a group is never asked about a plugin outside that group.
+
+**A task's error ends the run when nobody takes responsibility.** `Kernel.run` then stops, unmounts everything and raises the error. This holds for the task of any plugin, also one that was added after the start. A failed `mount` does not end a run: the plugin stays `failed` (KERNEL-26). A plugin can also end a run itself with `ctx.home.fail(error)`.
+
+**The `supervisor` plugin restarts failed plugins.** It answers `PluginFailed` with `True`, waits, and restarts the plugin by calling `replace` with the same plugin. It supervises the plugins of its own group and of the groups below it, unless a supervisor nearer to the failed plugin answers first. One entry at the top level covers a deployment, and an entry inside a group gives that group its own policy:
+
+```yaml
+- id: supervisor
+  name: supervisor
+  config:
+    restarts: 3
+    within: 60
+    delay: 1
+    backoff: 2
+    give_up: stop
+```
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `restarts` | How often one plugin is restarted within `within` seconds. The next failure after that makes the supervisor give up on the plugin. | 3 |
+| `within` | The length, in seconds, of the window in which restarts are counted. | 60 |
+| `delay` | The seconds to wait before the first restart. | 1 |
+| `backoff` | The factor by which the wait grows with each further restart within the window. | 2 |
+| `give_up` | What happens when the supervisor gives up. `stop` ends the run with the plugin's error. `leave` leaves the plugin failed and the rest running. | `stop` |
+
+A plugin that knows that it is unhealthy asks for a restart itself. It fires `RestartWanted`, an `Asked` event, and the nearest supervisor answers:
+
+```python
+await ctx.events.serial(RestartWanted(ctx.home, ctx.id, "lost the connection"), nearest=True)
+```
+
+A restarted plugin starts from nothing: the kernel undoes what it did through its context and calls `mount` again. The plugins that depend on it are unmounted before it and mounted again after it.
 
 ## Events
 
@@ -205,6 +317,8 @@ The owner of an event is the plugin that fires it. There are five firing methods
 | `Around[R]` | `waterfall` | Each listener wraps the next one, and the last listener wraps the owner's own operation. | The event and `next` |
 
 An answer is any value except `None` and `False` themselves, so `0` and an empty string are answers (KERNEL-12).
+
+`serial` normally asks the listeners of the topmost group first. With `nearest=True` it asks the listeners of the group where the event is fired first, then those of each group above, and none below (KERNEL-35).
 
 The event class fixes the signature of its listeners. A type checker checks the signature where the code is statically typed, and `on` checks it when the listener is registered. `on` raises `TypeError` for a listener with the wrong signature, and a firing method raises `TypeError` for an event of a class that it cannot fire (KERNEL-16). `R` is the type of the answer or of the result: `class Charging(Around[Receipt])`.
 
@@ -254,6 +368,8 @@ store = "shop:Store"
 
 `plan` composes the entries and builds each plugin from its settings, so it reports a `BadEntry` before `run` would. Under each plugin it prints the plugin's settings as the settings class validated them, so it shows what the patches changed. A setting that is `None` is left out, and a secret that the settings class declares as a Pydantic `SecretStr` is masked.
 
+**Applying a changed file.** `python -m firebox run` reads the deployment file again when the process receives `SIGHUP`, and applies it to the running kernel with `apply`. It logs what it added, removed, replaced and updated. A file that is wrong is logged and changes nothing (CONFIG-9).
+
 **No secrets in deployment files.** A setting should name the place where a secret is stored, such as an environment variable or a file, and should not contain the secret. The kernel does not enforce this.
 
 ## Rules
@@ -267,7 +383,7 @@ Each rule has a test of the same number in `tests/`.
 | KERNEL-3 | `ctx.get` returns only a service that the plugin declared in `needs`, and `ctx.provide` accepts only a service that the plugin declared in `provides`. Both raise `NotDeclared` otherwise. When a plugin's `mount` returns without providing a service that the plugin declared in `provides`, the kernel raises `NotProvided`. |
 | KERNEL-4 | At unmount, the kernel undoes everything that a plugin did through its context, the last action first. |
 | KERNEL-5 | When a plugin's `mount` fails, the kernel undoes what that plugin did, unmounts the plugins that were mounted before it, and raises the error. It does not mount the plugins after it. |
-| KERNEL-6 | A task starts when every plugin is mounted. Each task has ended before any plugin is unmounted, except a task that is left behind (KERNEL-8). The task that started last ends first. `run` waits for the first task that ends, unmounts everything, and raises the error of that task, if it raised one. With no task, `run` raises `NothingToRun`. `run` does not stop for a task that the kernel itself ended (KERNEL-28). |
+| KERNEL-6 | A task starts when every plugin is mounted. Each task has ended before any plugin is unmounted, except a task that is left behind (KERNEL-8). The task that started last ends first. `run` runs until a task from the start ends by itself, then unmounts everything. When that task ended with an error and nobody took responsibility for its plugin, `run` raises the error (KERNEL-34). With no task, `run` raises `NothingToRun`. `run` does not stop for a task that the kernel itself ended (KERNEL-28). |
 | KERNEL-7 | A kernel can be started again after it has stopped. A service has one provider at a time: a second `ctx.provide` for the same service, while the first provider is mounted, raises `Clash`. |
 | KERNEL-8 | Stopping has a time limit. When a task does not end within the grace period after its `stop` is called, the kernel cancels it and logs a warning. The tests cover a `stop` that does nothing and a `stop` that never returns. When a task does not end within the grace period after it is cancelled, the kernel logs an error and leaves the task behind. The kernel unmounts the plugins in every case. `left()` names the tasks that were left behind, for as long as they run. |
 | KERNEL-9 | The kernel calls each `ctx.ready` callback when every plugin is mounted, in mount order and before any task starts. A callback can be a coroutine function. Everything that a callback does through the context is undone at unmount. A callback that fails is treated like a `mount` that fails: no task starts, the kernel unmounts everything, and it raises the error. The kernel calls a callback once for each start. |
@@ -290,6 +406,17 @@ Each rule has a test of the same number in `tests/`.
 | KERNEL-26 | A `mount` that raises while the group runs makes the plugin `failed`. The kernel undoes what the plugin did, keeps the error on the plugin, logs it, and keeps running. A plugin that needs a service of the failed plugin waits. The kernel does not mount a failed plugin again until it is replaced. At a start, a `mount` that raises still stops the start. |
 | KERNEL-27 | A provider is one mount of one plugin. When another plugin comes to provide a service that an active plugin needs, for example because a group gets a provider of its own that shadows the one above, the kernel unmounts that plugin and mounts it again against the new provider. During its unmounting, `ctx.get` returns the service that the plugin was mounted against. |
 | KERNEL-28 | `run` does not stop for a task that the kernel ended because its plugin was unmounted. When the kernel has ended every task that there was at the start, `run` waits on the tasks that there are then, and raises `NothingToRun` when there are none. |
+| KERNEL-29 | A provided object must be an instance of the service type, which is a class or a protocol: `ctx.provide` raises `WrongService` otherwise. A type that `isinstance` cannot check, such as a protocol that is not runtime-checkable, is accepted. A service is provided as an object or as a factory, and never as both or neither. |
+| KERNEL-30 | With `ctx.provide(Service, factory=make)`, the kernel calls `make(consumer)` for each plugin that needs the service, when it mounts that plugin. The factory can be a coroutine function. What `consumer.defer` registers runs when that plugin is unmounted, after the plugin's own undos. The object is checked like any other. A service with a factory has no shared object to get. |
+| KERNEL-31 | `ctx.intercept(Service, settings)` attaches settings to a service for the plugins of the caller's group and of the groups below, until the caller is unmounted. A factory receives the settings merged from the top-level group down. A plugin that is already mounted keeps its object until it is replaced. |
+| KERNEL-32 | The kernel fires `Providing` when it hands a service to a plugin that it mounts. A listener is around that step and can return another object, which must be an instance of the service type. A listener reaches the plugins that are mounted after it is registered. |
+| KERNEL-33 | The kernel fires `PluginChanged` when a plugin becomes `pending`, `active` or `failed`, and `PluginRemoved` when a plugin is removed. A listener that raises is logged, and the kernel goes on. |
+| KERNEL-34 | When a task of a plugin ends with an error, the kernel unmounts the plugin, after the plugins that depend on it, marks it as `failed`, and fires `PluginFailed`. When no listener answers `True`, `run` stops and raises the error, also for a plugin that was added after the start. When a listener answers `True`, the run goes on. `fail(error)` ends a run with an error of the caller's choice. |
+| KERNEL-35 | `serial(event, nearest=True)` asks the listeners of the group where the event is fired first, then those of each group above, and none below. The kernel fires `PluginFailed` this way, so the listener nearest to a failed plugin is asked first, and a listener inside a group is not asked about a plugin outside it. |
+| KERNEL-36 | The `supervisor` plugin answers `PluginFailed` and restarts the plugin by replacing it with itself, after `delay` seconds, which grow by `backoff`. After `restarts` restarts of one plugin within `within` seconds it gives up: with `stop` the run ends with the plugin's error, and with `leave` the plugin stays failed. It restarts a plugin whose `mount` keeps failing as well, and a plugin that asks with `RestartWanted`. |
+| KERNEL-37 | `ctx.later(Service)` says that a declared service comes after `mount`, and the plugins that need it wait. `Provision.provide` provides the service, as an object or through a factory, and the kernel mounts the plugins that waited. `Provision.withdraw` first unmounts the plugins that were mounted against the service, and then takes the service away. |
+| KERNEL-38 | `apply` makes a new set of plugins the plugins of a group. It adds, removes and replaces by id, and leaves a plugin of the same class with equal settings alone. It unmounts what goes before it mounts what comes. It raises `Clash` or `Cycle` for the new set before anything changes. |
+| KERNEL-39 | A plugin that overrides `reconfigure` and returns `True` takes new settings in place during `apply`: it stays mounted, and the kernel sets its `config`. A plugin that does not is replaced. |
 
 | Rule | |
 |---|---|
@@ -301,12 +428,13 @@ Each rule has a test of the same number in `tests/`.
 | CONFIG-6 | `plan` prints the plugins in mount order, with the services that each needs and provides, and each plugin's settings under it. `run` mounts, runs and unmounts, and reports an error in one line. (`run` also writes the plugins' log output, from the level `--log` up; no test covers that.) |
 | CONFIG-7 | On the command line, `ctx.root` is the directory of the root file, whatever the current directory is. The grace period is the value of `--grace`, or ten seconds without it. |
 | CONFIG-8 | When one or more tasks ignore cancellation, `run` ends the process itself. It first lets the kernel unmount everything else. Then it writes to the standard error any error that stopped the kernel, followed by the names of those tasks, and exits with status 1 without waiting for the tasks. |
+| CONFIG-9 | On `SIGHUP`, `run` reads the deployment file again and applies it to the running kernel. It logs what changed. A file that is wrong is logged and changes nothing. |
 
 ## Design choices
 
 ### Services and mount order
 
-- **`needs` and `provides` are class attributes.** The kernel reads them and resolves a group's mount order before it mounts any plugin of that group. A start therefore raises `Unmet`, `Clash` or `Cycle` before anything is mounted, for the top-level plugins and for every group that a `group` entry declares. A group that a plugin builds in its own `mount` is checked when it mounts. `plan` runs the same check without mounting anything. *Cost:* a plugin provides only at its `mount`: it cannot provide a service later, or withdraw one while it stays mounted.
+- **`needs` and `provides` are class attributes.** The kernel reads them and resolves a group's mount order before it mounts any plugin of that group. A start therefore raises `Unmet`, `Clash` or `Cycle` before anything is mounted, for the top-level plugins and for every group that a `group` entry declares. A group that a plugin builds in its own `mount` is checked when it mounts. `plan` runs the same check without mounting anything. A plugin can also provide a service after its `mount` and withdraw it again ("Services").
 - **A service is identified by its type.** `ctx.get(App)` is statically typed, and the key is a class, not a string that could be misspelled. *Cost:* to provide two objects of the same type, a deployment needs two distinct service types or two groups.
 - **`ctx.get` returns only the services that the plugin declares as needed.** For any other service it raises `NotDeclared`. So the mount order that the kernel resolved is the real dependency order.
 
@@ -319,6 +447,22 @@ Each rule has a test of the same number in `tests/`.
 - **A provider is identified by the plugin and its mount, not by the value that it provides.** A plugin is therefore mounted again whenever its provider is replaced, also when the new provider gives an equal value.
 - **Changes run one at a time, in the task that asks for them.** The order of mounting and unmounting is then always the same for the same change. *Cost:* plugins are not mounted concurrently, and a `mount` cannot wait for another task that changes the group.
 - **The lifecycle follows the Cordis paper,** sections 3.2 and 4.2 of arXiv 2608.25512: a plugin is compared with the providers that it was mounted against, and a provider waits for its dependents.
+
+### Services for each consumer
+
+- **The provider decides whether a service is shared.** Whether an object can be shared is a property of the service. A consumer calls `ctx.get` in both cases. *Cost:* a consumer cannot ask for an object of its own from a provider that shares one.
+- **A factory is named by a keyword, `factory=`.** A class is callable and so are some objects, so the kernel cannot tell a factory from a service by looking at it.
+- **The kernel hands a service to a plugin once, when it mounts the plugin.** A plugin calls `ctx.get` in `mount` and keeps the object, so nothing later would see a second read. Cordis intercepts each read of `ctx.service`, which a JavaScript proxy makes possible. Python has no proxy that is as transparent. *Cost:* a new factory, setting or hook reaches a running plugin only when that plugin is replaced.
+- **The kernel checks the service type when it can.** `isinstance` finds a plugin that provides the wrong object at once. A protocol that is not runtime-checkable is left to the type checker, as Python does.
+- **A plugin says explicitly that a service comes later.** `ctx.later` keeps `NotProvided` for a plugin that simply forgot to provide. Cordis has no such check: there a declared service that never arrives leaves its dependents waiting.
+- **A plugin that declares a need for the group it mounts is a consumer too.** The kernel hands it the service, and a factory makes an object for it. *Cost:* one object that nobody uses.
+
+### Failures
+
+- **A task that ends with an error fails its plugin.** The plugin is then in a state that nobody planned for, so the kernel unmounts it and its dependents. *Cost:* a plugin cannot keep running after one of its tasks has died.
+- **An error that nobody takes responsibility for ends the run.** A deployment without a supervisor stops loudly, as it did before. With a supervisor, the supervisor decides.
+- **The nearest listener is asked about a failure first.** A group can then have its own policy, and the top level has the last word. *Cost:* a second order of delivery next to the usual one, in which the topmost group hears first.
+- **Supervision is a plugin, not a part of the kernel.** The kernel provides states, events and `replace`. How often to retry, and when to give up, differs from one application to the next. Cordis does not retry a failed component at all; the policy follows Erlang's supervisors.
 
 ### Starting
 
@@ -365,12 +509,16 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 | A plugin is loaded and unloaded while it runs, and the plugins that inject its service are started again | The same: `add`, `remove` and `replace` on a group, and the dependents follow. A whole group is mounted and stopped as well. |
 | A plugin whose service is missing stays pending, and that is not an error | The same while the kernel runs. A start raises `Unmet` for a need that no plugin declares. |
 | A plugin that fails to load is marked as failed, and the rest keeps running | The same after the start. At a start, a `mount` that raises stops the start. |
-| A plugin can provide and withdraw a service at any time while it is active | A plugin provides only at its `mount`. |
-| The loader applies a changed configuration file to the running system, and replaces modules whose source changed | Not built |
+| A plugin can provide and withdraw a service at any time while it is active | The same, through the `Provision` that `ctx.provide` and `ctx.later` return. A plugin must say with `ctx.later` that a service comes after its `mount`. |
+| A provider is a function from settings to a value, so each consumer can get a value of its own | `ctx.provide(Service, factory=make)` |
+| The loader applies a changed configuration file to the running system | `Group.apply`, and `SIGHUP` under `python -m firebox run`. A group whose entries changed is replaced as a whole. |
+| A changed configuration restarts a component, unless the component takes it in place | The same: `Plugin.reconfigure` |
+| The loader replaces modules whose source changed | Not built, and not planned. A reloaded Python module yields new classes, and a service is identified by its class. |
+| A component that failed is not retried until it is revised | The same in the kernel. The `supervisor` plugin restarts failed plugins by a policy, which Cordis does not have. |
 | A group of entries, and `include` for a file of entries with patches over it, which it also writes back | The built-in `group` plugin, with `include` and `entries`. Firebox never writes a deployment file back. |
-| Reading a service is itself a waterfall, so a plugin can put itself around any service | Not built |
-| `ctx.intercept(name, config)`: settings for a service within a scope | Not built. A patch to the deployment file changes settings. |
-| Events about the framework itself: a listener registered, an event fired, a plugin's state | Not built. The startup log lists the listeners. |
+| Reading a service is itself a waterfall, so a plugin can put itself around any service at each read | The event `Providing` is around the handing over of a service, once, when the plugin is mounted. |
+| `ctx.intercept(name, config)`: settings for a service within a scope | `ctx.intercept(Service, settings)`. A factory receives the settings. |
+| Events about the framework itself: a listener registered, an event fired, a plugin's state | `PluginChanged`, `PluginRemoved` and `PluginFailed` for a plugin's state. Listeners are listed in the startup log, and no event is fired for them. |
 
 ## Limitations
 
@@ -380,7 +528,9 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 - **Plugins are trusted, not sandboxed.** A plugin runs with the full access of the process. It can reach any store or secret the process can reach, and it can change other parts of the application directly, bypassing events.
 - **Patches can override settings, but not remove them.** A patch that swaps the plugin under an id keeps the settings already there, so the new plugin must accept them. If it does not, disable the entry and add a separate one ("Patches").
 - **A plugin that is mounted again starts from nothing.** The kernel undoes what the plugin did and calls `mount` again, so the plugin's in-memory state is lost unless a service that outlives it holds that state.
-- **The kernel does not restart a failed plugin,** and it does not apply a changed deployment file to a running deployment. Both can be built on `add`, `remove` and `replace` ("Changing a running group").
+- **A factory, a setting and a hook reach a plugin when it is mounted.** A plugin that is already running keeps the object it has, until it is replaced ("Services").
+- **`apply` does not look inside a group.** A `group` entry whose entries changed has other settings, so the whole group is replaced.
+- **A task that ends without an error is not a failure.** `run` stops when such a task was started at the start, and nothing happens when it belongs to a plugin that was added later.
 - **A `mount` must not wait for another task that changes the mounted plugins.** Changes run one at a time, so that task would wait for the `mount`, and the `mount` for the task.
 - **`run` watches only the tasks that exist when the kernel finishes starting.** A task in a group mounted later is not watched: when that task ends, the kernel keeps running.
 - **The result type of `Asked[R]` and `Around[R]` is a hint, not a check.** Neither the runtime nor a type checker enforces `R` against what a listener returns. The listener's signature is enforced (KERNEL-16).

@@ -1,10 +1,12 @@
-"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-8)."""
+"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-9)."""
 
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -212,3 +214,60 @@ def test_config_8_run_ends_the_process_when_a_task_ignores_cancellation(tmp_path
         "ValueError: broken",
         "python -m firebox: ending the process, because these tasks did not end when they were cancelled: stubborn",
     ]
+
+
+def test_config_9_run_applies_the_deployment_file_again_on_a_hangup(tmp_path: Path) -> None:
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("this platform has no SIGHUP")
+    here = Path(__file__).parent
+    environment = os.environ | {"PYTHONPATH": os.pathsep.join([str(here.parent / "src"), str(here)])}
+    trace = tmp_path / "trace.txt"
+    trace.write_text("")
+
+    def says(id: str, word: str) -> str:
+        return f"- id: {id}\n  name: kernel_plugins:SaysPlugin\n  config: {{word: {word}, file: {trace}}}\n"
+
+    def lines() -> list[str]:
+        return trace.read_text().splitlines()
+
+    def until(expected: list[str]) -> None:
+        # The limit makes a deployment that does not react a failure, and not a hang.
+        deadline = time.monotonic() + 20
+        while lines() != expected:
+            assert time.monotonic() < deadline, lines()
+            time.sleep(0.02)
+
+    root = written(tmp_path, "firebox.yml", says("a", "one"))
+    log = tmp_path / "log.txt"
+
+    def logged(text: str) -> None:
+        deadline = time.monotonic() + 20
+        while text not in log.read_text():
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+
+    with log.open("w") as errors:
+        process = subprocess.Popen([sys.executable, "-m", "firebox", "run", str(root)], env=environment, stdout=subprocess.DEVNULL, stderr=errors)
+    try:
+        until(["a says one"])
+        # Other settings for one plugin, and a new plugin: the first is replaced and the second is added.
+        root.write_text(says("a", "two") + says("b", "hi"))
+        process.send_signal(signal.SIGHUP)
+        until(["a says one", "a unmounted", "a says two", "b says hi"])
+        logged("the deployment file was applied: added b; replaced a")
+        # A file that is wrong changes nothing.
+        root.write_text("- id: a\n  name: kernel_plugins:NoSuchPlugin\n")
+        process.send_signal(signal.SIGHUP)
+        logged("the deployment file was not applied: BadEntry")
+        # The next file takes one plugin away.
+        root.write_text(says("a", "two"))
+        process.send_signal(signal.SIGHUP)
+        until(["a says one", "a unmounted", "a says two", "b says hi", "b unmounted"])
+        logged("the deployment file was applied: removed b")
+        process.send_signal(signal.SIGINT)
+        process.wait(timeout=20)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert process.returncode == 0 and lines()[-1] == "a unmounted"

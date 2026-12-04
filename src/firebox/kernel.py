@@ -56,8 +56,9 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self, cast
 
-from firebox.events import Events
-from firebox.plugin import Context, Plugin
+from firebox.config import laid_over
+from firebox.events import Asked, Events, Told
+from firebox.plugin import NOTHING, Consumer, Context, Plugin, Providing, WrongService
 
 GRACE = 10.0
 """How long a task has to end when it is asked to, in seconds."""
@@ -117,6 +118,82 @@ class Standing:
     """The error that a failed plugin raised."""
 
 
+@dataclass(frozen=True)
+class PluginChanged(Told):
+    """A plugin of a group has a new state.  The kernel fires this on the
+    group's event bus with ``emit``, so a listener is a plain function."""
+
+    group: Group
+    id: str
+    name: str
+    state: State
+    error: BaseException | None = None
+
+
+@dataclass(frozen=True)
+class PluginRemoved(Told):
+    """A plugin was taken out of a group with ``Group.remove``."""
+
+    group: Group
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class PluginFailed(Asked[bool]):
+    """A plugin failed while the kernel runs, and the kernel asks who
+    takes responsibility for it.
+
+    ``task`` is false when the plugin's ``mount`` raised, and true when
+    one of its tasks ended with an error.  In both cases the plugin is
+    unmounted and ``failed`` when the question is asked.
+
+    The kernel asks the listeners of the plugin's own group first, and
+    then those of each group above, the nearest first.  A listener
+    that answers ``True`` takes responsibility, for example by
+    replacing the plugin later.  When a task failed and no listener
+    answers, ``Kernel.run`` stops and raises the error."""
+
+    group: Group
+    id: str
+    name: str
+    error: BaseException
+    task: bool
+
+
+class _Factory:
+    """A service that is made for each plugin that needs it."""
+
+    def __init__(self, make: Callable[[Consumer], object]) -> None:
+        self.make = make
+
+
+def fitting[T](service: type[T], value: object, by: str) -> T:
+    """*value*, when it is an instance of *service*.  A type that
+    ``isinstance`` cannot check, such as a protocol that is not
+    runtime-checkable, is left to the type checker: the value is
+    accepted."""
+    try:
+        fits = isinstance(value, service)
+    except TypeError:
+        return cast(T, value)
+    if not fits:
+        raise WrongService(f"{by} gives an object of type {type(value).__name__} as {service.__name__}, which it is not")
+    return cast(T, value)
+
+
+@dataclass(frozen=True)
+class Applied:
+    """What ``Group.apply`` did, as the ids of the plugins concerned."""
+
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    replaced: tuple[str, ...] = ()
+    """Plugins of another class, or with other settings that they did not take in place."""
+    updated: tuple[str, ...] = ()
+    """Plugins that took other settings in place (``Plugin.reconfigure``)."""
+
+
 class _Slot:
     """One plugin of a group, with its state.
 
@@ -141,6 +218,10 @@ class _Slot:
         Plugins are unmounted in the reverse of this order."""
         self.retired = False
         """Whether the plugin is being removed."""
+        self.late: set[type] = set()
+        """The services that the plugin said it provides after its ``mount``."""
+        self.failing = False
+        """Whether a task of the plugin ended with an error, so that the plugin is to be unmounted."""
         self.error: BaseException | None = None
 
     @property
@@ -181,6 +262,10 @@ class Group:
         self._slots: dict[str, _Slot] = {id: _Slot(self, id, plugin) for id, plugin in self.plugins.items()}
         self._services: dict[type, object] = {}
         self._providers: dict[type, object] = {}
+        self._leaving: set[type] = set()
+        """The services of this group that are being withdrawn: no plugin is mounted against them any more."""
+        self._settings: dict[type, list[Mapping[str, Any]]] = {}
+        """The settings that plugins of this group attached to the use of a service."""
         self._mounted: list[Context] = []
         self._ready: list[tuple[Context | None, Callable[[], object]]] = []
         self._waiting: list[tuple[Context, Callable[[], Coroutine[Any, Any, None]], Callable[[], object] | None]] = []
@@ -194,6 +279,11 @@ class Group:
         self._clock = 0
         self._ended: set[asyncio.Task[None]] = set()
         """The tasks that the kernel itself ended.  ``Kernel.run`` does not stop for them."""
+        self._chores: set[asyncio.Task[None]] = set()
+        """What the kernel does in the background: handling a task that failed."""
+        self._watched: set[asyncio.Task[None]] = set()
+        self._stop_request: asyncio.Event | None = None
+        self._stop_error: BaseException | None = None
 
     def path(self, id: str) -> str:
         """The id of a plugin of this group with the group's name before
@@ -325,7 +415,9 @@ class Group:
 
     def _begin(self) -> None:
         for ctx, run, stop in self._waiting:
-            self._tasks.append((ctx.name, asyncio.create_task(run(), name=ctx.name), stop))
+            task = asyncio.create_task(run(), name=ctx.name)
+            task.add_done_callback(lambda done, ctx=ctx: self._task_done(ctx, done))
+            self._tasks.append((ctx.name, task, stop))
         self._waiting.clear()
         self.started = True
         for below in self._below:
@@ -357,6 +449,10 @@ class Group:
         below before; then unmount each plugin, the last one first.  A
         group that is stopped is below nothing any more."""
         async with self._exclusive():
+            if self.above is None:
+                for chore in list(self._chores):
+                    if chore is not asyncio.current_task():
+                        chore.cancel()
             self._ready.clear()
             await self._end_tasks()
             while len(self._mounted) > 0:
@@ -400,6 +496,9 @@ class Group:
             self._slots[id] = _Slot(self, id, plugin)
             if self._live:
                 await self._settle()
+                if self._slots[id].state is State.pending:
+                    self._tell_of(PluginChanged(self, id, self.path(id), State.pending))
+                self._nothing_left()
             return self.states()[id]
 
     async def remove(self, id: str) -> None:
@@ -417,6 +516,9 @@ class Group:
             finally:
                 del self._slots[id]
                 del self.plugins[id]
+            if self._live:
+                self._tell_of(PluginRemoved(self, id, self.path(id)))
+                self._nothing_left()
 
     async def replace(self, id: str, plugin: Plugin[Any]) -> Standing:
         """Put *plugin* in the place of the plugin under *id*.
@@ -435,7 +537,58 @@ class Group:
             self._slots[id] = _Slot(self, id, plugin)
             if self._live:
                 await self._settle()
+                self._nothing_left()
             return self.states()[id]
+
+    async def apply(self, plugins: Mapping[str, Plugin[Any]]) -> Applied:
+        """Make *plugins* the plugins of the group, also while it runs,
+        with as little change as that takes.  The plugins are compared
+        with the present ones by id:
+
+        - a new id is added, and an id that is gone is removed;
+        - a plugin of the same class with equal settings is left alone;
+        - a plugin of the same class with other settings is asked to
+          take them in place (``Plugin.reconfigure``), and replaced
+          when it does not;
+        - a plugin of another class is replaced.
+
+        The kernel unmounts what goes before it mounts what comes, and
+        the plugins that depend on a changed plugin follow as for
+        ``add``, ``remove`` and ``replace``.  ``Clash`` and ``Cycle``
+        are raised for the new set before anything changes.  The result
+        says what was done."""
+        async with self._exclusive():
+            same = {id for id, plugin in plugins.items() if id in self.plugins and type(self.plugins[id]) is type(plugin) and self.plugins[id].config == plugin.config}
+            final: dict[str, Plugin[Any]] = {id: self.plugins[id] if id in same else plugin for id, plugin in plugins.items()}
+            self._order(final, unmet=False)
+            updated: list[str] = []
+            for id, plugin in plugins.items():
+                held = self._slots.get(id)
+                if held is None or id in same or type(held.plugin) is not type(plugin) or held.state is not State.active:
+                    continue
+                if await held.plugin.reconfigure(plugin.config):
+                    held.plugin.config = plugin.config
+                    final[id] = held.plugin
+                    updated.append(id)
+            kept = same | set(updated)
+            removed = [id for id in self.plugins if id not in plugins]
+            replaced = [id for id in plugins if id in self.plugins and id not in kept]
+            added = [id for id in plugins if id not in self.plugins]
+            for id in (*removed, *replaced):
+                self._slots[id].retired = True
+            if self._live:
+                await self._settle()
+            self._slots = {id: self._slots[id] if id in kept else _Slot(self, id, plugin) for id, plugin in final.items()}
+            self.plugins = dict(final)
+            if self._live:
+                await self._settle()
+                for id in removed:
+                    self._tell_of(PluginRemoved(self, id, self.path(id)))
+                for id in (*added, *replaced):
+                    if self._slots[id].state is State.pending:
+                        self._tell_of(PluginChanged(self, id, self.path(id), State.pending))
+                self._nothing_left()
+            return Applied(tuple(added), tuple(removed), tuple(replaced), tuple(updated))
 
     def states(self) -> dict[str, Standing]:
         """The state of each plugin of the group, by id."""
@@ -472,7 +625,7 @@ class Group:
     def _provider(self, service: type) -> object | None:
         """What identifies the provider of *service* for this group now:
         the one of this group, or else of the nearest group above."""
-        if service in self._services:
+        if service in self._services and service not in self._leaving:
             return self._providers[service]
         return None if self.above is None else self.above._provider(service)
 
@@ -518,7 +671,7 @@ class Group:
         A plugin that depends on a plugin in the list is in the list too,
         and comes before it, because it was mounted after it."""
         active = [slot for slot in self._all() if slot.state is State.active]
-        doomed = [slot for slot in active if slot.retired or slot.group._target(slot) != slot.committed]
+        doomed = [slot for slot in active if slot.retired or slot.failing or slot.group._target(slot) != slot.committed]
         while True:
             leaving = {(slot, slot.epoch) for slot in doomed}
             more = [slot for slot in active if slot not in doomed and any(provider in leaving for provider in slot.committed.values())]
@@ -543,6 +696,8 @@ class Group:
             if slot.group._live and not slot.retired:
                 missing = ", ".join(service.__name__ for service in slot.group._missing(slot))
                 logger.info("'%s' is unmounted%s", slot.name, f", and waits for {missing}" if missing else "")
+                if slot.state is State.pending:
+                    slot.group._tell_of(PluginChanged(slot.group, slot.id, slot.name, State.pending))
 
     async def _activate(self, slot: _Slot, target: dict[type, object], *, starting: bool) -> None:
         """Mount the plugin of *slot* against the providers of *target*.
@@ -551,14 +706,18 @@ class Group:
         stops the group.  After the start, the kernel undoes what the
         plugin did, marks it as failed, logs the error and returns."""
         top = self._top()
-        ctx = Context(self, slot.id, slot.plugin, {service: self.get(service) for service in target})
+        handed: dict[type, object] = {}
+        ctx = Context(self, slot.id, slot.plugin, handed)
         slot.ctx, slot.committed, slot.error = ctx, target, None
         slot.epoch += 1
+        slot.late = set()
         self._mounted.append(ctx)
         try:
+            for service in target:
+                handed[service] = await self._hand(service, ctx)
             await slot.plugin.mount(ctx)
             for service in slot.plugin.provides:
-                if service not in self._services:
+                if service not in self._services and service not in slot.late:
                     raise NotProvided(f"'{ctx.name}' says that it provides {service.__name__}, and did not")
             if not starting and self.started:
                 await self._tell()
@@ -570,13 +729,92 @@ class Group:
                 raise
             slot.state, slot.error = State.failed, error
             logger.error("'%s' failed to mount, and stays unmounted until it is replaced: %s: %s", slot.name, type(error).__name__, error)
+            await self._failed(slot, error, task=False)
             return
         top._clock += 1
         slot.seq = top._clock
         slot.state = State.active
+        self._tell_of(PluginChanged(self, slot.id, slot.name, State.active))
         if not starting and self.started:
             self._begin()
             logger.info("'%s' is mounted", slot.name)
+
+    def _tell_of(self, event: Told) -> None:
+        """Fire one of the kernel's own events.  A listener that raises is
+        logged, and does not stop what the kernel is doing."""
+        try:
+            self.events.emit(event)
+        except Exception:
+            logger.exception("a listener of %s raised", type(event).__name__)
+
+    async def _failed(self, slot: _Slot, error: BaseException, *, task: bool) -> bool:
+        """Tell that the plugin of *slot* failed, and ask who takes
+        responsibility for it.  The result is whether a listener did."""
+        self._tell_of(PluginChanged(self, slot.id, slot.name, State.failed, error))
+        try:
+            answer = await self.events.serial(PluginFailed(self, slot.id, slot.name, error, task), nearest=True)
+        except Exception:
+            logger.exception("a listener of PluginFailed raised")
+            return False
+        return answer is True
+
+    def _task_done(self, ctx: Context, task: asyncio.Task[None]) -> None:
+        """Called when a task of a plugin ends, however it ends."""
+        top = self._top()
+        if task in top._ended or task.cancelled():
+            return
+        error = task.exception()
+        if error is None:
+            # It ended by itself.  ``Kernel.run`` runs until a task of the start does that.
+            if task in top._watched:
+                top._request_stop(None)
+            return
+        chore = asyncio.create_task(self._task_failed(ctx, error))
+        top._chores.add(chore)
+        chore.add_done_callback(top._chores.discard)
+
+    async def _task_failed(self, ctx: Context, error: BaseException) -> None:
+        """A task of the plugin of *ctx* ended with *error*.  The kernel
+        unmounts the plugin, after the plugins that depend on it, marks
+        it as failed, and asks who takes responsibility.  When nobody
+        does, ``Kernel.run`` stops and raises the error."""
+        top = self._top()
+        async with self._exclusive():
+            slot = self._slots.get(ctx.id)
+            logger.error("a task of '%s' ended with an error: %s: %s", ctx.name, type(error).__name__, error)
+            if slot is None or slot.ctx is not ctx or slot.state is not State.active:
+                # The plugin was unmounted in the meantime: there is nothing left to undo.
+                top._request_stop(error)
+                return
+            slot.failing = True
+            try:
+                await top._deactivate(top._doomed())
+            finally:
+                slot.failing = False
+            slot.state, slot.error = State.failed, error
+            await top._settle()
+            if not await self._failed(slot, error, task=True):
+                top._request_stop(error)
+
+    def _nothing_left(self) -> None:
+        """After a change that a caller asked for: when ``Kernel.run`` is
+        running and no task is left, there is nothing to run any more."""
+        top = self._top()
+        if top._stop_request is not None and top.started and len(top.tasks()) == 0:
+            top._request_stop(NothingToRun("the kernel ended every task, and no plugin has started another: there is nothing left to run"))
+
+    def _request_stop(self, error: BaseException | None) -> None:
+        """Ask ``Kernel.run`` to stop, and to raise *error* when there is one."""
+        if self._stop_request is None or self._stop_request.is_set():
+            return
+        self._stop_error = error
+        self._stop_request.set()
+
+    def fail(self, error: BaseException) -> None:
+        """End ``Kernel.run`` with *error*: everything is unmounted, and
+        the error is raised.  A plugin that gives up on the deployment
+        calls this.  Without ``Kernel.run``, nothing happens."""
+        self._top()._request_stop(error)
 
     async def _unmount(self, slot: _Slot) -> None:
         """End the tasks of one plugin, and undo what it did through its context."""
@@ -641,7 +879,7 @@ class Group:
         """The service that a mounted plugin provides: one of this group,
         or else of the nearest group above."""
         if service in self._services:
-            return cast(T, self._services[service])
+            return self._shared(service)
         if self.above is not None:
             return self.above.get(service)
         raise NotProvided(f"no mounted plugin provides {service.__name__}")
@@ -652,14 +890,20 @@ class Group:
         for what the group has of its own this way."""
         if service not in self._services:
             raise NotProvided(f"no mounted plugin of the group '{self.name}' provides {service.__name__}")
-        return cast(T, self._services[service])
+        return self._shared(service)
+
+    def _shared[T](self, service: type[T]) -> T:
+        held = self._services[service]
+        if isinstance(held, _Factory):
+            raise NotProvided(f"{service.__name__} is made for each plugin that needs it: there is no shared object to get")
+        return cast(T, held)
 
     def has(self, service: type) -> bool:
         """Whether a mounted plugin of this group or of a group above
         provides *service* now."""
         return service in self._services or (self.above is not None and self.above.has(service))
 
-    def offer(self, service: type, it: object, by: str = "", id: str | None = None) -> Callable[[], None]:
+    def offer(self, service: type, it: object = NOTHING, by: str = "", id: str | None = None, *, factory: Callable[[Consumer], object] | None = None) -> Callable[[], None]:
         """Keep *it* as the service of this group, and give what takes it
         away again.  ``Context.provide`` uses this.  A service that a
         group above has too is this group's own from now on, for its
@@ -669,7 +913,8 @@ class Group:
             raise Clash(f"{service.__name__} is provided already")
         if self.above is not None and self.above.has(service):
             logger.info("'%s' provides %s for its group, in place of the one above", by or self.name, service.__name__)
-        self._services[service] = it
+        # An object is checked now.  What a factory makes is checked when it is handed to a plugin.
+        self._services[service] = _Factory(factory) if factory is not None else fitting(service, it, f"'{by or self.name}'")
         # The provider is the plugin under *id* at its present mount.  A
         # service that is offered without a plugin is its own provider.
         slot = self._slots.get(id) if id is not None else None
@@ -680,6 +925,78 @@ class Group:
             self._providers.pop(service, None)
 
         return take_away
+
+    def _late(self, id: str, service: type) -> None:
+        """The plugin under *id* provides *service* after its ``mount``.  ``Context.later`` uses this."""
+        self._slots[id].late.add(service)
+
+    async def _supply(self, service: type, it: object, by: str, id: str, factory: Callable[[Consumer], object] | None) -> Callable[[], None]:
+        """Provide *service* after the ``mount`` of its plugin, and mount
+        the plugins that were waiting for it.  ``Provision.provide`` uses this."""
+        async with self._exclusive():
+            take = self.offer(service, it, by, id, factory=factory)
+            if self._live:
+                await self._settle()
+            return take
+
+    async def _withdraw(self, service: type, take: Callable[[], None]) -> None:
+        """Stop providing *service*.  The plugins that were mounted
+        against it are unmounted first, and only then is the service
+        taken away.  ``Provision.withdraw`` uses this."""
+        async with self._exclusive():
+            self._leaving.add(service)
+            try:
+                if self._live:
+                    await self._settle()
+            finally:
+                self._leaving.discard(service)
+                take()
+            if self._live:
+                self._nothing_left()
+
+    def intercept(self, service: type, settings: Mapping[str, Any]) -> Callable[[], None]:
+        """Attach *settings* to the use of *service* by the plugins of
+        this group and of the groups below, and give what takes them away
+        again.  ``Context.intercept`` uses this."""
+        attached = self._settings.setdefault(service, [])
+        attached.append(settings)
+
+        def take_away() -> None:
+            if settings in attached:
+                attached.remove(settings)
+
+        return take_away
+
+    def _settings_for(self, service: type) -> dict[str, Any]:
+        """The settings attached to *service* for a plugin of this group:
+        those of the top-level group first, and those of this group last,
+        so that the nearest group wins."""
+        merged: dict[str, Any] = {} if self.above is None else self.above._settings_for(service)
+        for settings in self._settings.get(service, []):
+            merged = laid_over(merged, settings)
+        return merged
+
+    async def _hand(self, service: type, ctx: Context) -> object:
+        """The object that the plugin of *ctx* gets for *service*.
+
+        It is the shared object, or what the provider's factory makes for
+        this plugin.  Each listener of ``Providing`` is around that, and
+        the result must be an instance of *service*."""
+        holder = self
+        while service not in holder._services or service in holder._leaving:
+            if holder.above is None:
+                raise NotProvided(f"no mounted plugin provides {service.__name__}")
+            holder = holder.above
+        held = holder._services[service]
+
+        async def made(providing: Providing) -> object:
+            if not isinstance(held, _Factory):
+                return held
+            value = held.make(Consumer(ctx.name, self._settings_for(service), ctx.defer))
+            return await value if inspect.isawaitable(value) else value
+
+        value = await self.events.waterfall(Providing(service, ctx.name), made)
+        return fitting(service, value, f"the factory or a listener of Providing for '{ctx.name}'")
 
     def task(self, ctx: Context, run: Callable[[], Coroutine[Any, Any, None]], stop: Callable[[], object] | None) -> None:
         """Keep a task to start when every plugin is mounted and told so.
@@ -702,6 +1019,10 @@ class Group:
         """End one task: ask it when it has a *stop*, and cancel it when
         it has none or does not end in time."""
         self._top()._ended.add(task)
+        if task.done():
+            if not task.cancelled():
+                task.exception()
+            return
         if task is asyncio.current_task():
             # The task is the one that asked for this: a plugin that removes or replaces itself.
             # It cannot wait for its own end, and it ends when it returns.
@@ -740,23 +1061,29 @@ class Kernel(Group):
         super().__init__(plugins, root=root, grace=grace)
 
     async def run(self) -> None:
-        """Start, wait until a task of a plugin ends by itself, and stop.
-        An error of that task is raised after everything is unmounted.
-        The tasks are the ones that there are when the kernel has started,
-        of each group.  A task that the kernel ended, because its plugin
-        was unmounted while the kernel ran, does not stop the kernel."""
-        async with self:
-            watched = set(self.tasks())
-            while True:
-                if len(watched) == 0:
+        """Start, run until something ends the run, and stop.  Three things
+        end it:
+
+        - a task that was started at the start ends by itself without an
+          error;
+        - a task of any plugin ends with an error, and no listener of
+          ``PluginFailed`` takes responsibility: the error is raised after
+          everything is unmounted;
+        - a plugin calls ``fail``.
+
+        A task that the kernel ended, because its plugin was unmounted
+        while the kernel ran, does not end the run.  When the kernel has
+        ended every task and none is left, there is nothing to run."""
+        self._stop_request = asyncio.Event()
+        self._stop_error = None
+        try:
+            async with self:
+                self._watched = set(self.tasks())
+                if len(self._watched) == 0:
                     raise NothingToRun("no plugin has a task: there is nothing to run")
-                done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
-                ended = [task for task in done if task not in self._ended]
-                if len(ended) > 0:
-                    break
-                watched -= done
-                if len(watched) == 0:
-                    # Every task of the start was ended by the kernel: wait on the tasks that there are now.
-                    watched = set(self.tasks())
-        for task in ended:
-            task.result()
+                await self._stop_request.wait()
+        finally:
+            self._stop_request = None
+            self._watched = set()
+        if self._stop_error is not None:
+            raise self._stop_error

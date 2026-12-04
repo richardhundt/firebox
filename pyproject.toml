@@ -33,6 +33,7 @@ dependencies = [
 # plugins to this group from its own package.
 [project.entry-points."firebox.plugins"]
 group = "firebox:GroupOf"
+supervisor = "firebox:Supervisor"
 
 [project.optional-dependencies]
 test = [
