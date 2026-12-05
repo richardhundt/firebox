@@ -3,7 +3,7 @@
 Firebox is a plugin microkernel for Python applications inspired by [Cordis](https://github.com/cordiverse/paper): the kernel reads one YAML deployment file, mounts each plugin when the services that it needs are there, lets them meet through typed services and events, and reverses every effect on shutdown. In the terms of the [Cordis paper](https://github.com/cordiverse/paper), it is a meta-framework for spatiotemporal composability, focusing on two main guarantees:
 
 - **Temporal composability (revertible effects).** When a plugin is disabled or unmounted, the changes it made (event listeners, services, started servers, opened connections) are undone in reverse order, so the application returns to its prior state with no leftover leaks.
-- **Spatial composability (reactive coeffects).** Plugins compose in scoped groups: a plugin reaches only the services it declared, in its own group or an ancestor; sibling groups never see each other, and whole groups mount and unmount while the application runs — one tenant's stack, a REST server brought up and taken down, a component replaced without downtime.
+- **Spatial composability (reactive coeffects).** A plugin reaches only the services it declared. A service is shared by the whole kernel unless an entry gives it a realm of its own, so a tenant's group keeps its stores to itself with one word, `isolate: true`. Whole groups mount and unmount while the application runs — one tenant's stack, a REST server brought up and taken down, a component replaced without downtime.
 
 The kernel is about 2,500 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
 
@@ -116,7 +116,7 @@ A plugin is a subclass of `Plugin` with `needs` and `provides` on the class and 
 
 | | |
 |---|---|
-| `ctx.get(Service)` | Retrieve a service the plugin declared, from its own group or the nearest group above. |
+| `ctx.get(Service)` | Retrieve a service the plugin declared. By default the whole kernel shares each service; an entry's `isolate` gives a service a realm of its own. |
 | `ctx.provide(Service, value)` | Register a service the plugin declared, until it unmounts. Every consumer gets `value`. |
 | `ctx.provide(Service, factory=make)` | Register a factory: each consumer gets an object of its own, made for it. |
 | `ctx.later(Service)` | Say that a declared service is provided after `mount`. |
@@ -168,7 +168,7 @@ A waterfall listener may modify the event it passes on, modify the result, or sh
 
 ## Groups
 
-Plugins can be bundled into a group. A group can be mounted at the top level, or by another plugin, so a subtree of functionality composes into your application recursively: a group's own members can mount groups in turn. A group has its own services: a plugin resolves a service in its own group first, then in the groups above, and sibling groups are never visible to each other. An event reaches the group that fired it, the groups above it and the groups below it, and never a sibling group. A group stops as a unit: its tasks end, its plugins unmount, and nothing else is touched. Groups suit multi-tenant deployments (one group per tenant, each with its own stores and directories) and components that start and stop while the rest of the application runs. Groups are declared in the deployment file like any other plugin; see [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#groups) for the rules.
+Plugins can be bundled into a group. A group can be mounted at the top level, or by another plugin, so a subtree of functionality composes into your application recursively: a group's own members can mount groups in turn. A group does not hide what its plugins provide: a service is shared by the whole kernel. An entry's `isolate` gives a service a realm of the entry's own, or a realm that entries share by name, and `isolate: true` on a group does so for every service that the group provides. An event reaches the group that fired it, the groups above it and the groups below it, and never a sibling group. A group stops as a unit: its tasks end, its plugins unmount, and nothing else is touched. Groups suit multi-tenant deployments (one group per tenant, each with its own stores and directories) and components that start and stop while the rest of the application runs. Groups are declared in the deployment file like any other plugin; see [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#groups) for the rules.
 
 ## Changing a running deployment
 

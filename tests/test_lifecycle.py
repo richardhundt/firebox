@@ -137,7 +137,7 @@ class Owner(Plugin):
         return self.wanted
 
     async def mount(self, ctx: Context) -> None:
-        self.group = await ctx.group(self.inner, name=self.label)
+        self.group = await ctx.group(self.inner, name=self.label, isolate=True)
         TRACE.append(f"{ctx.name} mounted")
 
 
@@ -345,7 +345,7 @@ async def test_kernel_27_a_plugin_is_mounted_again_when_another_plugin_comes_to_
         await settled()
         assert TRACE == ["acme/store mounted", "acme/uses ends", "acme/uses unmounted from top", "acme/uses mounted on own", "acme/uses ready", "acme/uses runs"]
         assert said(caplog) == [
-            "'acme/store' provides Store for its group, in place of the one above",
+            "'acme/store' provides Store in a realm of its own",
             "'acme/store' is mounted",
             "'acme/uses' is unmounted",
             "'acme/uses' is mounted",

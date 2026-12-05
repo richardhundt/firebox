@@ -151,7 +151,7 @@ class Provision[T]:
         service that is not provided does nothing."""
         take, self._take = self._take, None
         if take is not None:
-            await self._ctx._group._withdraw(self._service, take)
+            await self._ctx._group._withdraw(self._service, take, self._ctx.id)
 
     def _drop(self) -> None:
         take, self._take = self._take, None
@@ -191,6 +191,16 @@ class Plugin[C: PluginConfig = PluginConfig]:
     holds for the plugins of the group.  It is set from the entry's
     ``intercept``, or by whoever makes the plugin, and it can change
     while the plugin is mounted."""
+    isolate: Mapping[type, bool | str] | bool = {}
+    """The realms of this plugin's entry.  A service that is named with
+    ``True`` has a realm of the entry's own: nobody outside the entry
+    reads it or provides it there.  A service that is named with a
+    string is in the realm of that name, which every entry of the kernel
+    that names it shares.  A service that is not named is in the realm
+    that the entry inherits, which by default the whole kernel shares.
+    For a plugin that mounts a group, the realms hold for the group; and
+    ``True`` in place of a mapping gives every service that a plugin of
+    the group provides a realm of the group's own."""
     Config: ClassVar[type[PluginConfig]] = PluginConfig
     """The type of the settings, read from the class as it is written."""
 
@@ -425,7 +435,14 @@ class Context:
         plugin is unmounted, so the task ends on what it started on."""
         self._group.task(self, run, stop)
 
-    async def group(self, plugins: Mapping[str, Plugin[Any]], *, name: str | None = None, root: str | Path | None = None) -> Group:
+    async def group(
+        self,
+        plugins: Mapping[str, Plugin[Any]],
+        *,
+        name: str | None = None,
+        root: str | Path | None = None,
+        isolate: Mapping[type, bool | str] | bool | None = None,
+    ) -> Group:
         """Mount *plugins* as a group under this plugin, now.  It is
         stopped when this plugin is unmounted, or sooner by its ``stop``.
 
@@ -439,7 +456,7 @@ class Context:
         While the kernel starts, the plugins of the group are told and
         their tasks begin with everybody's.  Under a group that runs
         already, they are told and begin at once."""
-        return await self._group.below(self, plugins, name if name is not None else self.id, self.root if root is None else Path(root))
+        return await self._group.below(self, plugins, name if name is not None else self.id, self.root if root is None else Path(root), isolate)
 
     async def close(self) -> None:
         """Undo what the plugin did through this context, last first."""

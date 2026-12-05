@@ -77,12 +77,6 @@ class GroupOf[C: GroupConfig = GroupConfig](Plugin[C]):
             self._made[root] = plugins(self.entries(root))
         return self._made[root]
 
-    def needed(self, root: Path) -> tuple[type, ...]:
-        inner = self.plugins(root)
-        own = {service for plugin in inner.values() for service in plugin.provides}
-        needs = [service for plugin in inner.values() for service in plugin.needed(self.within(root))]
-        return tuple(dict.fromkeys(service for service in needs if service not in own))
-
     def declared_group(self, root: Path) -> tuple[Mapping[str, Plugin[Any]], Path]:
         return self.plugins(root), self.within(root)
 

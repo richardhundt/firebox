@@ -40,7 +40,8 @@ python -m firebox run firebox.yml      # mount, run until a task ends, unmount
 | **Service** | An object that one plugin provides and other plugins need. Its type identifies it. |
 | **Plugin** | A class that declares the services it needs and the services it provides. Its settings are a Pydantic model, and it has one lifecycle method, `mount`. |
 | **Context** | The object that the kernel passes to `mount`. When a plugin is unmounted, the kernel undoes everything that the plugin did through its context. |
-| **Group** | A set of plugins that a plugin mounts under itself. A group has its own services. The kernel is the top-level group. |
+| **Group** | A set of plugins that a plugin mounts under itself. It mounts and stops as a unit. The kernel is the top-level group. |
+| **Realm** | Where a service is kept. By default the whole kernel shares one realm for each service. An entry can give a service a realm of its own, or a realm that it shares with other entries by name. |
 | **Event** | A typed object that one plugin fires and other plugins listen to. The event's class decides how it is fired: it notifies listeners (`Told`), asks them for an answer (`Asked`), or lets them wrap an operation (`Around`). |
 | **Kernel** | Mounts each plugin when the services that the plugin needs are provided, calls each plugin's `ctx.ready` callbacks when the start has settled, and starts their tasks. It stops in the reverse order: first the tasks end, then the plugins are unmounted. |
 | **Deployment file** | A YAML list of entries, each with `id`, `name` and `config`. A deployment is a root file plus patch files that are applied over it by id. |
@@ -70,7 +71,7 @@ Firebox has no knowledge of the application that is built on it. To make a libra
 | `needs`, `provides` | The service types that the plugin needs, and the ones that it provides. The kernel reads both to resolve the mount order. |
 | `Plugin[SomeConfig]` | The type of the plugin's settings: a subclass of `PluginConfig`, which is a Pydantic model. The kernel validates the entry's `config` against it, and raises `BadEntry` for an unknown key. A base class that several plugins share takes a type parameter for the settings, which defaults to the base's own settings class: `class Role[C: RoleConfig = RoleConfig](Plugin[C])`, and then `class Agent(Role[AgentConfig])`. |
 | `async mount(ctx)` | The plugin's one lifecycle method. |
-| `ctx.get(Service)` | Returns a service that the plugin declared in `needs`: the one in its own group, or else the one in the nearest group above. It returns the service that the plugin was mounted against for as long as the plugin is mounted ("Changing a running group"). |
+| `ctx.get(Service)` | Returns a service that the plugin declared in `needs`, from the realm in which the plugin reads that service. By default that is the realm that the whole kernel shares ("Realms"). It returns the service that the plugin was mounted against for as long as the plugin is mounted ("Changing a running group"). |
 | `ctx.provide(Service, value)` | Provides a service that the plugin declared in `provides`, until the plugin is unmounted. Every plugin that needs the service gets `value`. The call returns a `Provision` ("Services"). |
 | `ctx.provide(Service, factory=make)` | Provides the service through a factory. Each plugin that needs the service gets an object of its own ("Services"). |
 | `ctx.later(Service)` | Says that the plugin provides a declared service after its `mount`, and returns the `Provision` to provide it with ("Services"). |
@@ -90,12 +91,13 @@ Firebox has no knowledge of the application that is built on it. To make a libra
 
 ## Groups
 
-Plugins can be bundled into a group. A group can be mounted at the root, or by another plugin, so a subtree of functionality composes into the application recursively: a group's own members can mount groups in turn. A group's services are scoped to the group, and the group mounts and stops as a unit. Use a group for a tenant with its own stores, and for a component that starts and stops while the rest of the application runs.
+Plugins can be bundled into a group. A group can be mounted at the root, or by another plugin, so a subtree of functionality composes into the application recursively: a group's own members can mount groups in turn. A group mounts and stops as a unit. Use a group for a set of plugins that belong together, for a tenant with its own stores, and for a component that starts and stops while the rest of the application runs.
 
 ```yaml
 - {id: app, name: shop:WebApp}
 - id: acme
   name: group
+  isolate: true                   # what this group's plugins provide is the group's own
   config:
     root: tenants/acme            # ctx.root for its entries: the base of relative paths in their settings
     include: tenant.yml           # a list of entries, written once
@@ -103,6 +105,7 @@ Plugins can be bundled into a group. A group can be mounted at the root, or by a
       - {id: store, config: {directory: orders}}
 - id: globex
   name: group
+  isolate: true
   config: {root: tenants/globex, include: tenant.yml}
 ```
 
@@ -115,18 +118,27 @@ class Tenants(Plugin[TenantsConfig]):
 
 | | The rule |
 |---|---|
-| **Needs** | A plugin gets a service from its own group first, and from the nearest group above if its own group does not provide it. |
-| **Collisions** | Two plugins of one group that provide the same service raise `Clash`. Two sibling groups can each provide the same service. |
-| **Shadowing** | When a group provides a service that a group above also provides, the group's own service shadows the one above, for the group's plugins and for the groups below it. The kernel logs it: `'acme/store' provides Store for its group, in place of the one above`. |
+| **Services** | A group does not hide what its plugins provide. A plugin of the top level, and a plugin of another group, can need a service that a plugin of a group provides. A group limits which plugins can read a service only when its entry gives the service a realm ("Realms" below). |
+| **Collisions** | Two plugins that provide the same service in the same realm raise `Clash`, wherever they are in the kernel. Two groups whose entries have no `isolate` and that each provide the same service therefore raise `Clash`. Two groups can each provide the same service when each gives it a realm of its own. |
 | **Events** | An event reaches the listeners of the group that fired it, of the groups above it and of the groups below it. The listeners of the topmost group are called first. An event never reaches a sibling group. So a listener at the top level hears every group's events, and a plugin in a group hears the events that are fired at the top level. |
 | **Lifetime** | A group that is mounted while the kernel starts is part of the start: the kernel mounts every plugin of every group before it calls any `ctx.ready` callback, and it calls every callback before it starts any task. For a group that is mounted while the kernel runs, the kernel calls the callbacks and starts the tasks at once. A group stops when the plugin that mounted it is unmounted. The plugin can also stop it earlier by calling `stop()` on the group that `ctx.group` returned. In both cases the kernel ends the group's tasks and unmounts its plugins, and nothing outside the group changes. |
 | **Names** | The name of a plugin in a group is prefixed with the group's name, in the log and in error messages: `acme/store`, `acme/eu/store`. |
 
 **The kernel is the top-level group.** `Kernel` is a `Group` that has no group above it and adds `run`. Every kernel rule applies inside a group as it does at the top level.
 
-**Groups as tenants.** To make a group a tenant, have its plugins keep their stores under the group's own directory, `ctx.root`. The stores then need no owner column, and no query has to filter by owner.
+**Realms.** Each service is kept in a realm. By default the whole kernel shares one realm for each service, so any plugin can need what any other plugin provides. An entry's `isolate` changes that for the entry's plugin and, when the plugin mounts a group, for the plugins of that group. `isolate` is a mapping from a service's type, written as `module:Class`, to the service's realm:
 
-**A plugin that mounts a group should declare the services that the group needs from above.** The kernel then mounts the plugin after the plugins that provide those services. The kernel reads the declaration from `Plugin.needed(root)`, where `root` is the plugin's `ctx.root`. The method returns `needs` unless a plugin overrides it. The built-in `group` plugin overrides it and derives the declaration from its entries. A plugin of your own that mounts groups should list those services in `needs`. Without the declaration the deployment still starts: the plugins of the group wait, and the kernel mounts them once the services are provided (KERNEL-22). A plugin that knows its group before it is mounted can also return the group's plugins and root from `declared_group(root)`. The kernel then checks that group at a start, and `plan` prints it. The built-in `group` plugin does this.
+| `isolate` on an entry | Meaning |
+|---|---|
+| `{"shop.stores:Store": true}` | `Store` has a realm of this entry's own. Only the entry's plugin reads `Store` from that realm and provides it there. On a `group` entry, the plugins of the group and of the groups below it do. |
+| `{"shop.stores:Store": eu}` | `Store` is in the realm named `eu`. Every entry of the kernel whose `isolate` gives `Store` the name `eu` shares that realm, wherever the entry is. A plugin whose entry does not name `eu` does not read `Store` from it. |
+| `true`, on an entry that mounts a group | Every service that a plugin of the group provides has a realm of the group's own. A service that the group does not provide is read from the realm that the group inherits. |
+
+A service that an entry does not name is in the realm that the entry inherits from the group above, and at the top that is the shared realm. A plugin that mounts a group in code passes the same mapping, or `True`, as `isolate`: `await ctx.group(plugins, isolate={Store: "eu"})`. The kernel logs a service that is provided outside the shared realm: `'acme/store' provides Store in a realm of its own`. `group.realm(Store)` returns the realm in which the plugins of a group read and provide `Store`; `None` is the shared realm (KERNEL-46, CONFIG-13).
+
+**Groups as tenants.** To make a group a tenant, give its entry `isolate: true`, and have its plugins keep their stores under the group's own directory, `ctx.root`. Each tenant then has its own stores and services, the stores need no owner column, and no query has to filter by owner.
+
+**A plugin that mounts a group needs nothing for the group.** Each plugin of the group waits for its own services, and the kernel mounts it once they are provided (KERNEL-22). The plugin that mounts the group declares only what it needs itself. A plugin that knows its group before it is mounted can return the group's plugins and root from `declared_group(root)`. At a start, the kernel then checks the plugins of that group for a `Clash`, and `plan` prints them. The built-in `group` plugin does this.
 
 **The built-in `group` plugin** mounts a list of entries as a group. Without `include`, the list is the `entries` setting. With `include`, the list is the entries of the included file, with `entries` applied over them by id. `root` sets `ctx.root` for the plugins of the group, relative to the root of the group above; without `root`, the group uses the root of the group above. The plugin's class is `GroupOf`. Subclass it for a plugin that does more with its group.
 
@@ -370,6 +382,7 @@ A deployment is a list of entries that `load` composes from a root file and its 
 | `id` | The entry's name. A patch finds an entry by its `id`, and the plugin reads it as `ctx.id`. |
 | `name` | The plugin. `module:Class` names a class in a module. A short name is an entry point in the entry-point group `firebox.plugins`. A package registers its plugins there in its `pyproject.toml`. Firebox itself registers one short name, `group`. A patch entry can omit `name`: the entry then keeps its plugin. |
 | `config` | The plugin's settings. |
+| `isolate` | The realms of this entry's services, by the service's type as `module:Class`: `true` for a realm of the entry's own, or the name of a shared realm. On an entry that mounts a group, `true` in place of the mapping isolates every service that the group provides ("Groups"). |
 | `intercept` | Metadata for this entry's use of a service, by the service's type as `module:Class`: `intercept: {"shop.stores:Store": {readonly: true}}`. On a `group` entry it holds for the plugins of the group ("Services"). A patch is laid over it member by member. |
 | `disabled` | With `true`, the kernel does not mount the entry. |
 
@@ -403,7 +416,7 @@ Each rule has a test of the same number in `tests/`.
 | Rule | |
 |---|---|
 | KERNEL-1 | The kernel mounts a plugin when the services that it needs are provided, whatever the order of the entries, and unmounts the plugins in the reverse of the order of mounting. `order()` gives the order that the declarations call for, without mounting anything. |
-| KERNEL-2 | A start raises `Clash` for two plugins that provide the same service, at the top level or in a group that a `group` entry declares, before it mounts anything. A plugin whose need no plugin provides, and plugins that need each other in a circle, do not stop the start: they are `inactive` and the others are mounted. `check()` reads the declarations and raises `Unmet`, `Clash` or `Cycle` without mounting anything. `run(strict=True)` raises `NotActive` for a plugin that is not active after the start. |
+| KERNEL-2 | A start raises `Clash` for two plugins that provide the same service in the same realm, at the top level or in a group that a `group` entry declares, before it mounts anything. A plugin whose need no plugin provides, and plugins that need each other in a circle, do not stop the start: they are `inactive` and the others are mounted. `check()` reads the declarations and raises `Unmet`, `Clash` or `Cycle` without mounting anything. `run(strict=True)` raises `NotActive` for a plugin that is not active after the start. |
 | KERNEL-3 | `ctx.get` returns only a service that the plugin declared in `needs`, and `ctx.provide` accepts only a service that the plugin declared in `provides`. Both raise `NotDeclared` otherwise. A plugin that declares a service in `provides` and does not provide it is mounted, and a plugin that needs the service stays `inactive`. |
 | KERNEL-4 | At unmount, the kernel undoes everything that a plugin did through its context, the last action first. |
 | KERNEL-5 | When a plugin's `mount` raises at a start, the kernel undoes what that plugin did and marks it as `failed`, with the error. The other plugins are mounted, and the start does not raise. `run(strict=True)` and `start(strict=True)` raise `NotActive`, which names the plugin and its error, and unmount everything. |
@@ -419,16 +432,16 @@ Each rule has a test of the same number in `tests/`.
 | KERNEL-15 | A `mount` that fails leaves no listener registered. |
 | KERNEL-16 | An event's class decides how the event is fired and what a listener takes. The class is exactly one of `Told`, `Asked` and `Around`. `on` raises `TypeError` for a listener whose signature does not fit the event's class, and a firing method raises `TypeError` for an event of a class that it cannot fire. A class that is none of the three, or more than one of them, cannot be used as an event. |
 | KERNEL-17 | A plugin can mount a group of plugins under itself. The kernel mounts each of them when its services are provided, and prefixes each name with the group's name. `ctx.group` returns when no plugin of the group is in transition. While the kernel starts, it calls their `ctx.ready` callbacks and starts their tasks together with those of all other plugins. Each of their tasks has ended before any plugin is unmounted. The group stops when the plugin that mounted it is unmounted. `run` also waits on the tasks of groups. |
-| KERNEL-18 | A group's services are visible only to the group's plugins and to the groups below it. A plugin gets a service from its own group, or else from the nearest group above. Two sibling groups can each provide the same service. When a group provides a service that a group above also provides, the group's own service shadows the one above, and the kernel logs it. A need that neither the group nor any group above provides raises `Unmet`, and nothing starts. |
+| KERNEL-18 | With `isolate=True`, every service that a plugin of a group provides is the group's own: the group's plugins and the groups below it read it, and no other plugin does. Two such groups side by side each provide the same service, and the kernel logs each service that is provided in a realm of its own. A plugin of a group reads a service that the group does not provide from the realm that the group inherits. A plugin whose need nobody provides waits. |
 | KERNEL-19 | For a group that is mounted while the kernel runs, the kernel calls the `ctx.ready` callbacks and starts the tasks at once. Stopping that group changes nothing outside it. When the group's mount fails, the kernel undoes it and keeps running. |
 | KERNEL-20 | An event reaches the listeners of the group that fired it, of the groups above it and of the groups below it. The listeners of the topmost group are called first. An event never reaches a sibling group. In a waterfall, the topmost listener is outermost. A stopped group receives no more events. |
-| KERNEL-21 | The built-in `group` plugin mounts a list of entries as a group. Without `include`, the list is its `entries` setting. With `include`, the list is the included file's entries, with `entries` applied over them by id. It needs the services that its entries need from above, so the kernel mounts it after their providers. `ctx.root` of its entries is the group's root. `plan` prints the entries of each group under the group's entry. |
+| KERNEL-21 | The built-in `group` plugin mounts a list of entries as a group. Without `include`, the list is its `entries` setting. With `include`, the list is the included file's entries, with `entries` applied over them by id. It needs nothing itself: each of its entries waits for its own services. Without `isolate`, what its entries provide is shared with the whole kernel. `ctx.root` of its entries is the group's root. `plan` prints the entries of each group under the group's entry. |
 | KERNEL-22 | Each plugin of a group is `inactive`, `loading`, `active`, `unloading` or `failed`, and `states()` reports the state of each with the services that an inactive plugin waits for. At a start, a plugin of a group whose service is mounted after the group waits, and the kernel mounts it once the service is provided. Its `ctx.ready` callbacks and its tasks then follow the three steps of the start. |
 | KERNEL-23 | `add` adds a plugin to a group that runs. The kernel mounts the plugin, calls its `ctx.ready` callbacks and starts its tasks. `add` raises `Taken` for an id that the group has, and `Clash` as a start would, before anything changes. A plugin whose service no plugin provides is added as `inactive`, and the kernel mounts it when a plugin provides the service. Plugins that need each other in a circle are added and stay `inactive`. A plugin that is added before the start is mounted at the start. |
 | KERNEL-24 | `remove` takes a plugin out of a group. The kernel first ends the tasks of the plugins that depend on it and unmounts them, while the service is still there. Those plugins become inactive, and the kernel mounts them again when a plugin provides the service. `remove` raises `NoSuchPlugin` for an id that the group does not have. A plugin can remove itself from its own task. |
 | KERNEL-25 | `replace` puts a plugin in the place of another under the same id, and the plugin keeps its position in the group. The kernel unmounts the dependents and the old plugin, mounts the new plugin, and mounts the dependents again. Replacing a plugin with itself restarts it. A replacement that cannot join is refused before the old plugin is touched. |
 | KERNEL-26 | A `mount` that raises while the group runs makes the plugin `failed`. The kernel undoes what the plugin did, keeps the error on the plugin, logs it, and keeps running. A plugin that needs a service of the failed plugin waits. The kernel does not mount a failed plugin again until it is replaced. At a start it is the same (KERNEL-5). |
-| KERNEL-27 | A provider is one mount of one plugin. When another plugin comes to provide a service that an active plugin needs, for example because a group gets a provider of its own that shadows the one above, the kernel unmounts that plugin and mounts it again against the new provider. During its unmounting, `ctx.get` returns the service that the plugin was mounted against. |
+| KERNEL-27 | A provider is one mount of one plugin. When another plugin comes to provide a service that an active plugin needs, for example because a group with `isolate=True` gets a provider of its own for a service that its plugins read from the realm above, the kernel unmounts that plugin and mounts it again against the new provider. During its unmounting, `ctx.get` returns the service that the plugin was mounted against. |
 | KERNEL-28 | `run` does not stop for a task that the kernel ended because its plugin was unmounted. When the kernel has ended every task that there was at the start, `run` waits on the tasks that there are then, and raises `NothingToRun` when there are none. |
 | KERNEL-29 | A provided object must be an instance of the service type, which is a class or a protocol: `ctx.provide` raises `WrongService` otherwise. A type that `isinstance` cannot check, such as a protocol that is not runtime-checkable, is accepted. A service is provided as an object or as a factory, and never as both or neither. |
 | KERNEL-30 | With `ctx.provide(Service, factory=make)`, the kernel calls `make(consumer)` for each plugin that needs the service, when it mounts that plugin. The factory can be a coroutine function. What `consumer.defer` registers runs when that plugin is unmounted, after the plugin's own undos. The object is checked like any other. A service with a factory has no shared object to get. |
@@ -447,6 +460,7 @@ Each rule has a test of the same number in `tests/`.
 | KERNEL-43 | A start mounts plugins that do not depend on each other side by side, and a plugin that needs a service when the service is provided, wherever it is listed. |
 | KERNEL-44 | `consumer.settings` is computed at each read. It merges what the consuming plugin declares (`Plugin.declares`), what the groups carry from the top-level group down (`ctx.intercept`, and the entry of a plugin that mounts a group), and what the consumer's own entry carries (`Plugin.intercept`); a later one wins. Metadata that changes reaches a plugin that is mounted, and `apply` gives an entry other metadata without unmounting anything. |
 | KERNEL-45 | `ctx.revise(config)` gives the calling plugin new settings, in place or by a replacement of its class, and `ctx.disable()` takes it out of its group. The kernel fires `PluginRevised` after either, with the settings or with `None`. |
+| KERNEL-46 | A service is shared by the whole kernel unless an entry gives it a realm. `isolate` names, for a service, `True` for a realm of the entry's own or a string for the realm of that name, which every entry that names it shares; on a group, `True` in place of the mapping isolates every service that the group provides. Two plugins that provide one service in one realm are a `Clash`, wherever they are. `apply` replaces a plugin whose realms changed. |
 
 | Rule | |
 |---|---|
@@ -462,6 +476,7 @@ Each rule has a test of the same number in `tests/`.
 | CONFIG-10 | `plan` lists a plugin that would wait and reports, on standard error, what it would wait for: a need that no plugin provides, or a circle of needs. With `--strict` that ends `plan` with status 1. `run --strict` ends the run with `NotActive` when a plugin is not active after the start. |
 | CONFIG-11 | An entry's `intercept` names a service by its type as `module:Class` and gives metadata for the entry's use of it. The plugin of the entry carries it, a patch is laid over it member by member, and `plan` prints it. A name that is no type is `BadEntry`. |
 | CONFIG-12 | `run` writes what a plugin changed of its own entry into the patch beside the root file, which it makes when it is not there: the new settings, or `disabled: true`, for a plugin inside a group under the group's entries. The root file and a named patch are not written. The next start reads the change. A patch changes the entries of a group by their ids, so the group's other entries stay as they are. |
+| CONFIG-13 | An entry's `isolate` names the realm of a service by the service's type as `module:Class`, or is `true` for a group. The plugin of the entry carries it, a patch is laid over it, and `plan` prints it. `plan` refuses a deployment in which two plugins provide one service in one realm. |
 
 ## Design choices
 
@@ -512,8 +527,9 @@ Each rule has a test of the same number in `tests/`.
 
 ### Services in groups
 
-- **A group's services are scoped to the group.** Plugins of the group and of the groups below it can get them, and no other plugin can. Isolation is the default, so a plugin author cannot forget to declare it. *Cost:* a service that every group should share must be provided in a group above them.
-- **A service provided in a group shadows the same service from a group above.** The kernel logs every case. Shadowing is how a group gets its own store or its own sign-in service while all groups share a web server that a group above provides.
+- **A service is shared by the whole kernel unless an entry gives it a realm.** This is the paper's isolation (Definitions 24 and 25, section 5.2.1): each context has a table from a service to a realm, a service that the table does not name is in its shared realm, and an entry's `isolate` names a realm of the entry's own (`true`) or a realm that entries share by name (a string). A group is a list of entries, and it is a scope only for the services that its entry isolates. *Cost:* a tenant's entry must say `isolate`, and a group that forgets it shares its services, which the kernel reports as a `Clash` when a second group provides the same one.
+- **`isolate: true` for a whole group is firebox's own.** The paper names each service. A tenant provides many services, so one word gives every service that the group provides a realm of the group's own.
+- **A realm of a group's own is how a group gets its own store or its own sign-in service** while all groups share a web server that the top level provides. The kernel logs each service that is provided outside the shared realm.
 
 ### Firing events
 
@@ -539,7 +555,8 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 | An event is a name, typed by an interface that plugins add to | An event is an instance of a class that its owner defines: a dataclass that subclasses `Told`, `Asked` or `Around` |
 | `emit`, `parallel`, `serial`, `bail`, `waterfall`, chosen by the caller at each call | The same five methods. The event's class decides which of them can fire it. `emit` and `bail` raise `TypeError` for a coroutine-function listener. |
 | In a waterfall, `next()` takes nothing, and a listener changes the arguments in place | `next()` passes the event on, and `next(another)` passes on a new event. An event is never modified in place. |
-| Every plugin is in a tree, and a service belongs to the whole tree unless a subtree is isolated for it by name (`ctx.isolate`) | A service is scoped to its group and the groups below it. Sibling groups never see it, and isolation needs no declaration. |
+| Every plugin is in a tree, and a service belongs to the whole tree unless a context isolates it. An entry's `isolate` gives a service a realm of the entry's own, or a realm that entries share by name. | The same: `isolate` on an entry, and on `ctx.group`. `isolate: true` for every service that a group provides is firebox's own shorthand. |
+| The loader reassigns an entry's realms in place when its `isolate` changes | `apply` replaces the entry, and the plugins that read the moved service follow. |
 | A plugin is loaded and unloaded while it runs, and the plugins that inject its service are started again | The same: `add`, `remove` and `replace` on a group, and the dependents follow. A whole group is mounted and stopped as well. |
 | Each component is a fiber with the states `INACTIVE`, `LOADING`, `ACTIVE`, `UNLOADING` and `FAILED`, and it runs its own transitions | The same: `State.inactive`, `loading`, `active`, `unloading`, `failed`, and a task for each plugin in transition. |
 | A plugin whose service is missing stays inactive, and that is not an error | The same, at a start and afterwards. `run --strict` makes it an error for an operator who wants that. |

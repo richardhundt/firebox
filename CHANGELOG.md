@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **A group no longer hides what its plugins provide.** A service is shared by the whole kernel unless an entry gives it a realm, after the Cordis paper's isolation. A deployment in which a group and another group, or the top level, provide the same service now raises `Clash`: give such a group `isolate: true`, which is the behaviour of 0.5.0 as an option.
+- An entry has `isolate`: for a service, named by its type as `module:Class`, `true` gives a realm of the entry's own and a string the realm of that name, which every entry that names it shares. On a group entry, `true` in place of the mapping isolates every service that the group provides. `ctx.group` takes the same values as `isolate=`.
+- `Group.realm(Service)` returns the realm in which the plugins of a group read and provide a service.
+- A `group` entry no longer declares the needs of its entries: each of its plugins waits for its own services. `plan` lists such a group as "needs nothing", and `plan` now refuses a deployment with two providers of one service in one realm.
+- The log line for a service that is provided outside the shared realm is now `'acme/store' provides Store in a realm of its own`. The message of `Unmet` is `'x' needs Bell, and no plugin provides it` at every level.
+
 ## 0.5.0
 
 - Metadata for the use of a service is read at each use, after the Cordis paper's interception. `consumer.settings` is now computed at each read, so a change reaches a plugin that is mounted, with no reload. Before, it was a dict that the kernel made once, at mount.

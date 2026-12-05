@@ -82,7 +82,7 @@ class Owner(Plugin):
     async def mount(self, ctx: Context) -> None:
         self.ctx = ctx
         for name, inner in self.given.items():
-            self.groups[name] = await ctx.group(inner, name=name)
+            self.groups[name] = await ctx.group(inner, name=name, isolate=True)
         TRACE.append(f"{ctx.name} mounted")
         ctx.defer(lambda: TRACE.append(f"{ctx.name} unmounted"))
 
@@ -149,10 +149,10 @@ async def test_kernel_18_what_a_group_provides_is_its_own(caplog: pytest.LogCapt
             assert acme.get(Desk).store is acme.get(Store) and globex.get(Desk).store is globex.get(Store) and kernel.get(Desk).store is kernel.get(Store)
             # Each group has its own store and desk in place of the ones above, whichever was mounted first, and that is said.
             assert sorted(record.getMessage() for record in caplog.records) == [
-                "'acme/desk' provides Desk for its group, in place of the one above",
-                "'acme/store' provides Store for its group, in place of the one above",
-                "'globex/desk' provides Desk for its group, in place of the one above",
-                "'globex/store' provides Store for its group, in place of the one above",
+                "'acme/desk' provides Desk in a realm of its own",
+                "'acme/store' provides Store in a realm of its own",
+                "'globex/desk' provides Desk in a realm of its own",
+                "'globex/store' provides Store in a realm of its own",
             ]
     # A group that provides what is provided above has its own in place of that one, and that is said.
     caplog.clear()
@@ -161,8 +161,8 @@ async def test_kernel_18_what_a_group_provides_is_its_own(caplog: pytest.LogCapt
         async with Kernel({"store": HasStore(), "tenants": shadowing, "desk": HasDesk()}) as kernel:
             assert shadowing.groups["acme"].get(Desk).store.path == "acme/store" and kernel.get(Desk).store.path == "store"
     assert [record.getMessage() for record in caplog.records] == [
-        "'acme/store' provides Store for its group, in place of the one above",
-        "'acme/desk' provides Desk for its group, in place of the one above",
+        "'acme/store' provides Store in a realm of its own",
+        "'acme/desk' provides Desk in a realm of its own",
     ]
 
     # Two plugins of one group that provide one service clash, as at the top.  The group is built in its owner's mount,
@@ -181,7 +181,7 @@ async def test_kernel_18_what_a_group_provides_is_its_own(caplog: pytest.LogCapt
         (group,) = failing.groups()
         assert {id: status.state for id, status in group.states().items()} == {"x": State.inactive} and group.states()["x"].waits == (Bell,)
         assert all(status.state is State.active for status in failing.states().values())
-    with pytest.raises(Unmet, match="'acme/bell' needs Bell, and no plugin of its group or of a group above provides it"):
+    with pytest.raises(Unmet, match="'acme/bell' needs Bell, and no plugin provides it"):
         Group({"bell": NeedsBell()}, above=failing, name="acme").order()
     # A plugin of a group waits for a service that a plugin above provides later, and is mounted once the service is there (KERNEL-22).
     TRACE.clear()
@@ -209,13 +209,13 @@ async def test_kernel_19_a_group_is_mounted_and_stopped_while_the_kernel_runs() 
         assert owner.ctx is not None and kernel.started
         TRACE.clear()
         # Under a group that runs, a new group is told and begins at once.
-        late = await owner.ctx.group({"works": Works(), "desk": HasDesk(), "store": HasStore()}, name="late")
+        late = await owner.ctx.group({"works": Works(), "desk": HasDesk(), "store": HasStore()}, name="late", isolate=True)
         await asyncio.sleep(0)
         assert TRACE == ["late/store mounted", "late/desk mounted on late/store", "late/works mounted", "late/works told", "late/works runs"]
         assert late.started and kernel.groups() == [late] and late in kernel.groups()
         # A plugin of it mounts a group of its own, below it.
         inner_owner = Owner({"eu": {"desk": HasDesk()}}, needs=(Store,))
-        deeper = await owner.ctx.group({"tenants": inner_owner}, name="deep")
+        deeper = await owner.ctx.group({"tenants": inner_owner}, name="deep", isolate=True)
         assert inner_owner.groups["eu"].name == "deep/eu" and inner_owner.groups["eu"].get(Desk).store.path == "store" and deeper.groups() == [inner_owner.groups["eu"]]
         await deeper.stop()
         # It is stopped by itself: its task ends, its plugins are unmounted, and nothing else is touched.
@@ -233,7 +233,7 @@ async def test_kernel_19_a_group_is_mounted_and_stopped_while_the_kernel_runs() 
                 raise OSError("no")
 
         TRACE.clear()
-        bad = await owner.ctx.group({"desk": HasDesk(), "breaks": Breaks()}, name="bad")
+        bad = await owner.ctx.group({"desk": HasDesk(), "breaks": Breaks()}, name="bad", isolate=True)
         # The group is mounted with the plugin that could be: the other is failed, with its error.
         assert TRACE == ["bad/desk mounted on store"] and kernel.groups() == [bad] and kernel.started
         assert bad.states()["desk"].state is State.active and isinstance(bad.states()["breaks"].error, OSError)
@@ -315,8 +315,8 @@ def test_kernel_21_the_plugin_group_mounts_a_list_of_entries_with_services_of_th
     )
     entries = [
         # Written once in a file, and each group says what is its own: its directory, and a setting laid over.
-        {"id": "acme", "name": "group", "config": {"include": "tenant.yml", "root": "tenants/acme"}},
-        {"id": "globex", "name": "group", "config": {"include": "tenant.yml", "root": "tenants/globex", "entries": [{"id": "store", "config": {"path": "other.db"}}]}},
+        {"id": "acme", "name": "group", "isolate": True, "config": {"include": "tenant.yml", "root": "tenants/acme"}},
+        {"id": "globex", "name": "group", "isolate": True, "config": {"include": "tenant.yml", "root": "tenants/globex", "entries": [{"id": "store", "config": {"path": "other.db"}}]}},
         # Entries of its own, which need the store of the top: the group is mounted after it, though it is listed before.
         {"id": "shared", "name": "group", "config": {"entries": [{"id": "desk", "name": "kernel_plugins:DeskPlugin"}]}},
         {"id": "store", "name": "kernel_plugins:StorePlugin", "config": {"path": "top.db"}},
@@ -329,8 +329,9 @@ def test_kernel_21_the_plugin_group_mounts_a_list_of_entries_with_services_of_th
         acme, globex, shared = made["acme"], made["globex"], made["shared"]
         assert isinstance(acme, GroupOf) and isinstance(globex, GroupOf) and isinstance(shared, GroupOf) and acme.group is None
         kernel = Kernel(made, root=tmp_path)
-        assert kernel.order() == ["acme", "globex", "store", "shared"]
-        assert shared.needed(tmp_path) == (Store,) and acme.needed(tmp_path) == ()
+        # A group needs nothing itself: each of its plugins waits for its own services.
+        assert kernel.order() == ["acme", "globex", "shared", "store"]
+        assert shared.needed(tmp_path) == () and acme.needed(tmp_path) == ()
         async with kernel:
             assert acme.group is not None and globex.group is not None and shared.group is not None
             assert (acme.group.name, acme.group.root) == ("acme", tmp_path / "tenants/acme")
@@ -340,6 +341,8 @@ def test_kernel_21_the_plugin_group_mounts_a_list_of_entries_with_services_of_th
             assert acme.group.get(Desk).store is acme.group.get(Store)
             # A group with no directory of its own has the one above, and its desk the store of the top.
             assert shared.group.root == tmp_path and shared.group.get(Desk).store is kernel.get(Store) and kernel.get(Store).path == str(tmp_path / "top.db")
+            # That group isolates nothing, so its desk is the desk of the whole kernel.  The other two groups keep theirs to themselves.
+            assert kernel.get(Desk) is shared.group.get(Desk) and acme.group.get(Desk) is not kernel.get(Desk)
             assert kernel.groups() == [acme.group, globex.group, shared.group]
         assert acme.group is None and kernel.groups() == []
 
@@ -350,6 +353,7 @@ def test_kernel_21_the_plugin_group_mounts_a_list_of_entries_with_services_of_th
         "acme: GroupOf, needs nothing, provides nothing",
         "    include: tenant.yml",
         "    root: tenants/acme",
+        "    isolate: every service that its group provides",
         "acme/store: StorePlugin, needs nothing, provides Store",
         "    path: data.db",
         "    cache: {}",
@@ -359,26 +363,35 @@ def test_kernel_21_the_plugin_group_mounts_a_list_of_entries_with_services_of_th
         "globex: GroupOf, needs nothing, provides nothing",
         "    include: tenant.yml",
         "    root: tenants/globex",
+        "    isolate: every service that its group provides",
         "globex/store: StorePlugin, needs nothing, provides Store",
         "    path: other.db",
         "    cache: {}",
         "    tags:",
         "    - a",
         "globex/desk: DeskPlugin, needs Store, provides Desk",
+        "shared: GroupOf, needs nothing, provides nothing",
+        "shared/desk: DeskPlugin, needs Store, provides Desk",
         "store: StorePlugin, needs nothing, provides Store",
         "    path: top.db",
         "    cache: {}",
         "    tags: []",
-        "shared: GroupOf, needs Store, provides nothing",
-        "shared/desk: DeskPlugin, needs Store, provides Desk",
     ]
 
-    # A clash inside a ``group`` entry is found before the kernel mounts anything, also when the group is listed last.
+    # A clash is found before the kernel mounts anything, at any depth.  A group does not hide what its plugins provide:
+    # a store inside two groups clashes with the store of the top.
     EVENTS.clear()
     twice = [{"id": one, "name": "kernel_plugins:StorePlugin"} for one in ("a", "b")]
-    clashing = Kernel(plugins([Entry(id="first", name="kernel_plugins:StorePlugin"), Entry(id="outer", name="group", config={"entries": [{"id": "inner", "name": "group", "config": {"entries": twice}}]})]), root=tmp_path)
+
+    def nested(**inner: Any) -> Kernel:
+        entries = [Entry(id="first", name="kernel_plugins:StorePlugin"), Entry(id="outer", name="group", config={"entries": [{"id": "inner", "name": "group", "config": {"entries": twice}, **inner}]})]
+        return Kernel(plugins(entries), root=tmp_path)
+
+    with pytest.raises(Clash, match="'first' and 'outer/inner/a' both provide Store"):
+        asyncio.run(nested().start())
+    # With a realm of its own, the inner group does not clash with the top, and its two stores clash with each other.
     with pytest.raises(Clash, match="'outer/inner/a' and 'outer/inner/b' both provide Store"):
-        asyncio.run(clashing.start())
+        asyncio.run(nested(isolate=True).start())
     assert EVENTS == []
     # An entry of a group that is wrong starts nothing: it is said when the order is found.
     wrong = plugins([Entry(id="acme", name="group", config={"entries": [{"id": "store", "name": "kernel_plugins:StorePlugin", "config": {"colour": "red"}}]})])

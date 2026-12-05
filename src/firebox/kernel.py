@@ -245,6 +245,8 @@ class _Fiber:
         """The position of this mount among all mounts of the kernel."""
         self.retired = False
         """Whether the plugin is being taken out."""
+        self.private = object()
+        """The realm of this plugin's own: a service that its entry isolates with ``True`` is kept under it."""
         self.halted = False
         """Whether the plugin's group is being stopped and has come to this plugin."""
         self.error: BaseException | None = None
@@ -412,9 +414,16 @@ class Group:
         """Whether the plugins of the group are mounted and told, and
         their tasks begun."""
         self._fibers: dict[str, _Fiber] = {id: _Fiber(self, id, plugin) for id, plugin in self.plugins.items()}
-        self._services: dict[type, object] = {}
-        self._providers: dict[type, object] = {}
-        self._leaving: set[type] = set()
+        self._store: dict[tuple[type, object], object] = {}
+        """At the top: each service that is provided, under its type and its realm."""
+        self._owners: dict[tuple[type, object], object] = {}
+        """At the top: what identifies the provider of each of them."""
+        self._leaving: set[tuple[type, object]] = set()
+        self._realms: dict[type, object] = {}
+        """The realm of each service that this group's entry isolates.  A service that is not here is in the realm of the group above."""
+        self._isolate_all = False
+        """Whether every service that a plugin of this group provides has a realm of the group's own."""
+        self._private = object()
         """The services of this group that are being withdrawn: no plugin is mounted against them any more."""
         self._settings: dict[type, list[Mapping[str, Any]]] = {}
         """The settings that plugins of this group attached to the use of a service."""
@@ -460,27 +469,33 @@ class Group:
         above."""
         return self._order(self.plugins)
 
-    def _order(self, plugins: Mapping[str, Plugin[Any]], *, unmet: bool = True, circles: bool = True) -> list[str]:
+    def _order(self, plugins: Mapping[str, Plugin[Any]], *, unmet: bool = True, circles: bool = True, provided: set[tuple[type, object]] | None = None) -> list[str]:
         """The mount order of *plugins* as the plugins of this group.  It
         reads declarations only, so it also checks a set of plugins that
         the group does not have yet.  With *unmet* false, a need that no
         plugin declares is not an error.  With *circles* false, plugins
         that need each other in a circle are no error either: they come
-        last, as they are listed."""
-        providers: dict[type, str] = {}
+        last, as they are listed.  *provided* is each service that a
+        plugin of the kernel says it provides, with its realm; with none,
+        it is read from the kernel as it is."""
+        keys = {id: self._keys(id, plugin) for id, plugin in plugins.items()}
+        providers: dict[tuple[type, object], str] = {}
         for id, plugin in plugins.items():
             for service in plugin.provides:
-                if service in providers:
-                    raise Clash(f"'{self.path(providers[service])}' and '{self.path(id)}' both provide {service.__name__}")
-                providers[service] = id
+                key = keys[id](service)
+                if key in providers:
+                    raise Clash(f"'{self.path(providers[key])}' and '{self.path(id)}' both provide {service.__name__}")
+                providers[key] = id
         after: dict[str, set[str]] = {}
         for id, plugin in plugins.items():
-            needs = plugin.needed(self.root)
-            for service in needs:
-                if unmet and service not in providers and not (self.above is not None and self.above.provides(service)):
-                    where = "no plugin provides it" if self.above is None else "no plugin of its group or of a group above provides it"
-                    raise Unmet(f"'{self.path(id)}' needs {service.__name__}, and {where}")
-            after[id] = {providers[service] for service in needs if service in providers} - {id}
+            needs = [service for service in plugin.needed(self.root) if service not in plugin.provides]
+            if unmet:
+                if provided is None:
+                    provided = {key for _, _, key in self._top()._provisions()}
+                for service in needs:
+                    if keys[id](service) not in providers and keys[id](service) not in provided:
+                        raise Unmet(f"'{self.path(id)}' needs {service.__name__}, and no plugin provides it")
+            after[id] = {providers[keys[id](service)] for service in needs if keys[id](service) in providers} - {id}
         order: list[str] = []
         while len(order) < len(after):
             ready = [id for id in after if id not in order and after[id] <= set(order)]
@@ -493,44 +508,121 @@ class Group:
         return order
 
     def check(self) -> None:
-        """Resolve the mount order of this group and of every group that
-        one of its plugins declares, at any depth, and raise the first
-        ``Unmet``, ``Clash`` or ``Cycle``.  Nothing is mounted.  ``plan``
-        and a strict run use this: a start does not, because a plugin
-        that cannot be mounted now may be mountable later.
+        """Read the declarations of this group and of every group below
+        it, mounted or declared by an entry, and raise the first ``Clash``,
+        ``Unmet`` or ``Cycle``.  Nothing is mounted.  ``plan`` and a strict
+        run use this: a start does not, because a plugin that cannot be
+        mounted now may be mountable later.
 
         A group that a plugin builds in its ``mount`` is not declared,
-        and is not checked."""
-        self.order()
-        for id, plugin in self.plugins.items():
-            declared = plugin.declared_group(self.root)
+        and is checked only while it is mounted."""
+        groups = list(self._tree())
+        named: dict[tuple[type, object], str] = {}
+        for group in groups:
+            for id, fiber in group._fibers.items():
+                for service in fiber.plugin.provides:
+                    key = group._key(service, fiber.plugin, fiber.private)
+                    if key in named:
+                        raise Clash(f"'{named[key]}' and '{group.path(id)}' both provide {service.__name__}")
+                    named[key] = group.path(id)
+        provided = set(named) | {key for _, _, key in self._top()._provisions()}
+        for group in groups:
+            group._order(group.plugins, provided=provided)
+
+    def _tree(self) -> Iterator[Group]:
+        """This group and the groups below it: the mounted group of a
+        plugin that has one, and otherwise the group that the plugin
+        declares, made for the reading and not mounted."""
+        yield self
+        for id, fiber in self._fibers.items():
+            mounted = [group for group in self._below if group.owner is fiber.plugin]
+            if len(mounted) > 0:
+                for group in mounted:
+                    yield from group._tree()
+                continue
+            declared = fiber.plugin.declared_group(self.root)
             if declared is not None:
                 inner, root = declared
-                Group(inner, root=root, grace=self.grace, above=self, name=self.path(id)).check()
+                group = Group(inner, root=root, grace=self.grace, above=self, name=self.path(id))
+                group._adopt(fiber.plugin, fiber.private, fiber.plugin.isolate)
+                yield from group._tree()
+
+    def _provisions(self) -> Iterator[tuple[str, type, tuple[type, object]]]:
+        """Each service that a plugin of this group, or of a group below
+        it, says that it provides: the plugin's name, the service, and the
+        service with its realm."""
+        for group in self._tree():
+            for id, fiber in group._fibers.items():
+                for service in fiber.plugin.provides:
+                    yield group.path(id), service, group._key(service, fiber.plugin, fiber.private)
 
     def _clashes(self, plugins: Mapping[str, Plugin[Any]]) -> None:
-        """Raise ``Clash`` when two of *plugins* say that they provide one
-        service.  A service has one possible provider in a group."""
-        providers: dict[type, str] = {}
-        for id, plugin in plugins.items():
-            for service in plugin.provides:
-                if service in providers:
-                    raise Clash(f"'{self.path(providers[service])}' and '{self.path(id)}' both provide {service.__name__}")
-                providers[service] = id
+        """Raise ``Clash`` when *plugins*, as the plugins of this group,
+        would have two plugins of the kernel provide one service in one
+        realm.  A service has one possible provider in a realm."""
+        direct = {self.path(id) for id in self._fibers}
+        named: dict[tuple[type, object], str] = {}
+        trial = Group(plugins, root=self.root, grace=self.grace, above=self.above, name=self.name)
+        trial._realms, trial._isolate_all, trial._private, trial.owner = self._realms, self._isolate_all, self._private, self.owner
+        for id, fiber in trial._fibers.items():
+            held = self._fibers.get(id)
+            if held is not None and held.plugin is fiber.plugin:
+                fiber.private = held.private
+        for name, service, key in trial._provisions():
+            if key in named and named[key] != name:
+                raise Clash(f"'{named[key]}' and '{name}' both provide {service.__name__}")
+            named[key] = name
+        # Beside every other plugin of the kernel, as the kernel is: not this group's own, which *plugins* take the place of.
+        for name, service, key in self._top()._provisions():
+            if name not in direct and key in named and named[key] != name:
+                raise Clash(f"'{named[key]}' and '{name}' both provide {service.__name__}")
 
-    def _clashes_below(self) -> None:
-        """``_clashes`` for this group and for every group that one of its plugins declares."""
-        self._clashes(self.plugins)
-        for id, plugin in self.plugins.items():
-            declared = plugin.declared_group(self.root)
-            if declared is not None:
-                inner, root = declared
-                Group(inner, root=root, grace=self.grace, above=self, name=self.path(id))._clashes_below()
+    # -- realms ------------------------------------------------------------------------
 
-    def provides(self, service: type) -> bool:
-        """Whether a plugin of this group or of a group above says that it
-        provides *service*."""
-        return any(service in plugin.provides for plugin in self.plugins.values()) or (self.above is not None and self.above.provides(service))
+    def realm(self, service: type) -> object:
+        """The realm in which a plugin of this group reads and provides
+        *service*: the one that this group's entry gave it, or else the
+        realm of the group above.  ``None`` is the realm that the whole
+        kernel shares."""
+        if service in self._realms:
+            return self._realms[service]
+        if self._isolate_all and self._declares(service):
+            return self._private
+        return None if self.above is None else self.above.realm(service)
+
+    def _adopt(self, owner: Plugin[Any], private: object, isolate: Mapping[type, bool | str] | bool) -> None:
+        """Take *owner* as the plugin that mounts this group, with the
+        realms that *isolate* gives the group.  *private* is the realm of
+        the owner's own, which the group shares with its owner."""
+        self.owner = owner
+        if isolate is True:
+            self._isolate_all = True
+        elif isinstance(isolate, Mapping):
+            for service, value in isolate.items():
+                if value is True:
+                    self._realms[service] = private
+                elif isinstance(value, str):
+                    self._realms[service] = ("named", value)
+
+    def _key(self, service: type, plugin: Plugin[Any], private: object) -> tuple[type, object]:
+        """*service* with the realm in which *plugin*, a plugin of this
+        group, reads and provides it: the realm of the plugin's own entry
+        when the entry isolates the service, and else the group's."""
+        isolate = plugin.isolate
+        if isinstance(isolate, Mapping):
+            value = isolate.get(service)
+            if value is True:
+                return service, private
+            if isinstance(value, str):
+                return service, ("named", value)
+        return service, self.realm(service)
+
+    def _keys(self, id: str, plugin: Plugin[Any]) -> Callable[[type], tuple[type, object]]:
+        """``_key`` for *plugin* under *id*: with the realm of the plugin's
+        own when the group has the plugin, and a new one otherwise."""
+        held = self._fibers.get(id)
+        private = held.private if held is not None and held.plugin is plugin else object()
+        return lambda service: self._key(service, plugin, private)
 
     # -- starting and stopping ---------------------------------------------------------
 
@@ -550,7 +642,7 @@ class Group:
         error of the first plugin that failed."""
         if self.above is None:
             self._ended.clear()
-            self._clashes_below()
+            self._clashes(self.plugins)
         self._live = True
         try:
             self._top()._refresh()
@@ -666,14 +758,16 @@ class Group:
             if not below.started:
                 below._begin()
 
-    async def below(self, owner: Context, plugins: Mapping[str, Plugin[Any]], name: str, root: Path) -> Group:
+    async def below(self, owner: Context, plugins: Mapping[str, Plugin[Any]], name: str, root: Path, isolate: Mapping[type, bool | str] | bool | None = None) -> Group:
         """Mount *plugins* as a group below this one, for the plugin of
         *owner*.  ``Context.group`` uses this.  It returns when no plugin
         of the new group is in transition: a plugin of it that waits for
         a service is ``inactive`` then."""
         group = Group(plugins, root=root, grace=self.grace, above=self, name=self.path(name))
-        group.owner = owner._plugin
-        group._clashes_below()
+        mounting = self._fibers.get(owner.id)
+        private = mounting.private if mounting is not None and mounting.ctx is owner else object()
+        group._adopt(owner._plugin, private, owner._plugin.isolate if isolate is None else isolate)
+        group._clashes(group.plugins)
         self._below.append(group)
         group.events.join(self.events)
         # Stopped with the plugin that mounted it, whatever becomes of the mounting below.
@@ -838,7 +932,8 @@ class Group:
             fiber = self._fibers.get(id)
             held = None if fiber is None else fiber.plugin
             final[id] = plugin
-            if fiber is None or held is None or type(held) is not type(plugin):
+            if fiber is None or held is None or type(held) is not type(plugin) or held.isolate != plugin.isolate:
+                # Another class, or other realms: the plugin is replaced.
                 continue
             groups = held.declared_group(self.root) is not None
             if held.config == plugin.config and not groups:
@@ -935,36 +1030,34 @@ class Group:
         for service in fiber.plugin.needed(self.root):
             if service in fiber.plugin.provides:
                 continue
-            provider = self._provider(service)
+            provider = self._provider(service, fiber)
             if provider is None:
                 return None
             target[service] = provider
         return target
 
     def _declares(self, service: type) -> bool:
-        """Whether a plugin of this group says that it provides *service*.
-        The service is then this group's own, whether or not that plugin
-        is mounted: a plugin of the group does not read the one above
-        meanwhile."""
+        """Whether a plugin of this group says that it provides *service*."""
         return any(service in fiber.plugin.provides for fiber in self._fibers.values())
 
-    def _provider(self, service: type) -> object | None:
-        """What identifies the provider of *service* for this group now:
-        the one of this group, or else of the nearest group above.  A
-        plugin provides only while it is active."""
-        if service in self._services and service not in self._leaving:
-            provider = self._providers[service]
-            if isinstance(provider, tuple):
-                fiber, epoch = cast("tuple[_Fiber, int]", provider)
-                if fiber.state is not State.active or fiber.epoch != epoch:
-                    return None
-            return provider
-        if self._declares(service) or service in self._services:
+    def _provider(self, service: type, fiber: _Fiber | None = None) -> object | None:
+        """What identifies the provider of *service* now, for *fiber*, a
+        plugin of this group, or with none for the group itself: whoever
+        provides the service in the realm that is read.  A plugin provides
+        only while it is active."""
+        top = self._top()
+        key = (service, self.realm(service)) if fiber is None else self._key(service, fiber.plugin, fiber.private)
+        if key not in top._store or key in top._leaving:
             return None
-        return None if self.above is None else self.above._provider(service)
+        provider = top._owners[key]
+        if isinstance(provider, tuple):
+            owner, epoch = cast("tuple[_Fiber, int]", provider)
+            if owner.state is not State.active or owner.epoch != epoch:
+                return None
+        return provider
 
     def _missing(self, fiber: _Fiber) -> tuple[type, ...]:
-        return tuple(service for service in fiber.plugin.needed(self.root) if service not in fiber.plugin.provides and self._provider(service) is None)
+        return tuple(service for service in fiber.plugin.needed(self.root) if service not in fiber.plugin.provides and self._provider(service, fiber) is None)
 
     def _all(self) -> Iterator[_Fiber]:
         """Every plugin of this group and of the groups below it."""
@@ -1102,53 +1195,59 @@ class Group:
     # -- services ----------------------------------------------------------------------
 
     def get[T](self, service: type[T]) -> T:
-        """The service that a mounted plugin provides: one of this group,
-        or else of the nearest group above."""
-        if service in self._services:
-            return self._shared(service)
-        if self.above is not None:
-            return self.above.get(service)
-        raise NotProvided(f"no mounted plugin provides {service.__name__}")
+        """The service that a mounted plugin provides, in the realm in
+        which the plugins of this group read it."""
+        return self._shared(service, (service, self.realm(service)))
 
     def own[T](self, service: type[T]) -> T:
         """The service that a mounted plugin of this group itself
-        provides: never one from above.  Whoever mounted the group asks
-        for what the group has of its own this way."""
-        if service not in self._services:
-            raise NotProvided(f"no mounted plugin of the group '{self.name}' provides {service.__name__}")
-        return self._shared(service)
+        provides.  Whoever mounted the group asks for what the group has
+        of its own this way."""
+        top = self._top()
+        for key, provider in top._owners.items():
+            if key[0] is service and isinstance(provider, tuple) and cast("tuple[_Fiber, int]", provider)[0].group is self:
+                return self._shared(service, key)
+        raise NotProvided(f"no mounted plugin of the group '{self.name}' provides {service.__name__}")
 
-    def _shared[T](self, service: type[T]) -> T:
-        held = self._services[service]
+    def _shared[T](self, service: type[T], key: tuple[type, object]) -> T:
+        store = self._top()._store
+        if key not in store:
+            raise NotProvided(f"no mounted plugin provides {service.__name__}")
+        held = store[key]
         if isinstance(held, _Factory):
             raise NotProvided(f"{service.__name__} is made for each plugin that needs it: there is no shared object to get")
         return cast(T, held)
 
     def has(self, service: type) -> bool:
-        """Whether a mounted plugin of this group or of a group above
-        provides *service* now."""
-        return service in self._services or (self.above is not None and self.above.has(service))
+        """Whether a mounted plugin provides *service* now, in the realm
+        in which the plugins of this group read it."""
+        return (service, self.realm(service)) in self._top()._store
 
     def offer(self, service: type, it: object = NOTHING, by: str = "", id: str | None = None, *, factory: Callable[[Consumer], object] | None = None) -> Callable[[], None]:
-        """Keep *it* as the service of this group, and give what takes it
-        away again.  ``Context.provide`` uses this.  A service that a
-        group above has too is this group's own from now on, for its
-        plugins and the groups below, and that is said in the log of the
-        program."""
-        if service in self._services:
+        """Keep *it* as the service, in the realm in which the plugin under
+        *id* provides it, and give what takes it away again.
+        ``Context.provide`` uses this.  A service that is provided in a
+        realm of its own, and not in the one that the whole kernel shares,
+        is said in the log of the program."""
+        top = self._top()
+        fiber = self._fibers.get(id) if id is not None else None
+        key = (service, self.realm(service)) if fiber is None else self._key(service, fiber.plugin, fiber.private)
+        if key in top._store:
             raise Clash(f"{service.__name__} is provided already")
-        if self.above is not None and self.above.provides(service):
-            logger.info("'%s' provides %s for its group, in place of the one above", by or self.name, service.__name__)
+        realm = key[1]
+        if isinstance(realm, tuple):
+            logger.info("'%s' provides %s in the realm '%s'", by or self.name, service.__name__, realm[1])
+        elif realm is not None:
+            logger.info("'%s' provides %s in a realm of its own", by or self.name, service.__name__)
         # An object is checked now.  What a factory makes is checked when it is handed to a plugin.
-        self._services[service] = _Factory(factory) if factory is not None else fitting(service, it, f"'{by or self.name}'")
+        top._store[key] = _Factory(factory) if factory is not None else fitting(service, it, f"'{by or self.name}'")
         # The provider is the plugin under *id* at its present mount.  A
         # service that is offered without a plugin is its own provider.
-        fiber = self._fibers.get(id) if id is not None else None
-        self._providers[service] = (fiber, fiber.epoch) if fiber is not None else object()
+        top._owners[key] = (fiber, fiber.epoch) if fiber is not None else object()
 
         def take_away() -> None:
-            self._services.pop(service, None)
-            self._providers.pop(service, None)
+            top._store.pop(key, None)
+            top._owners.pop(key, None)
 
         return take_away
 
@@ -1166,16 +1265,19 @@ class Group:
             await self._changed()
         return take
 
-    async def _withdraw(self, service: type, take: Callable[[], None]) -> None:
+    async def _withdraw(self, service: type, take: Callable[[], None], id: str | None = None) -> None:
         """Stop providing *service*.  The plugins that were mounted
         against it are unmounted first, and only then is the service
         taken away.  ``Provision.withdraw`` uses this."""
-        self._leaving.add(service)
+        top = self._top()
+        fiber = self._fibers.get(id) if id is not None else None
+        key = (service, self.realm(service)) if fiber is None else self._key(service, fiber.plugin, fiber.private)
+        top._leaving.add(key)
         try:
             if self._live:
                 await self._changed()
         finally:
-            self._leaving.discard(service)
+            top._leaving.discard(key)
             take()
         if self._live:
             await self._changed()
@@ -1221,14 +1323,12 @@ class Group:
         It is the shared object, or what the provider's factory makes for
         this plugin.  Each listener of ``Providing`` is around that, and
         the result must be an instance of *service*."""
-        holder = self
-        while service not in holder._services and not holder._declares(service):
-            if holder.above is None:
-                raise NotProvided(f"no mounted plugin provides {service.__name__}")
-            holder = holder.above
-        if service not in holder._services or service in holder._leaving:
+        top = self._top()
+        fiber = self._fibers.get(ctx.id)
+        key = (service, self.realm(service)) if fiber is None else self._key(service, fiber.plugin, fiber.private)
+        if key not in top._store or key in top._leaving:
             raise NotProvided(f"no mounted plugin provides {service.__name__}")
-        held = holder._services[service]
+        held = top._store[key]
 
         async def made(providing: Providing) -> object:
             if not isinstance(held, _Factory):

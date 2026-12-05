@@ -1,4 +1,4 @@
-"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-12)."""
+"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-13)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
-from kernel_plugins import EVENTS, DeskPlugin, Kind, Store, StoreConfig, StorePlugin, Wide, WideConfig
+from kernel_plugins import EVENTS, Desk, DeskPlugin, Kind, Store, StoreConfig, StorePlugin, Wide, WideConfig
 
 from firebox import GRACE, BadEntry, Entry, GroupOf, Kernel, Unmet, laid_over, load, member, patched, plugins, read, resolve
 import yaml
@@ -363,3 +363,35 @@ def test_config_12_run_writes_what_a_plugin_changed_of_its_own_entry_into_the_pa
     # The next start reads the patch: the plugin has the settings that it gave itself, and the other is not mounted.
     again = plugins(load(deployment))
     assert sorted(again) == ["a", "c"] and again["a"].config.model_dump() == {"word": "two", "file": str(trace)}
+
+
+def test_config_13_an_entry_names_the_realms_of_its_services(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = written(
+        tmp_path,
+        "firebox.yml",
+        "- id: store\n  name: kernel_plugins:StorePlugin\n  isolate:\n    kernel_plugins:Store: eu\n"
+        "- id: desk\n  name: kernel_plugins:DeskPlugin\n  isolate:\n    kernel_plugins:Store: eu\n    kernel_plugins:Desk: true\n"
+        "- id: acme\n  name: group\n  isolate: true\n  config:\n    entries:\n      - {id: store, name: \"kernel_plugins:StorePlugin\"}\n",
+    )
+    made = plugins(load(root))
+    # A service is named by its type; ``true`` is a realm of the entry's own, and a string the realm of that name.
+    assert made["store"].isolate == {Store: "eu"} and made["desk"].isolate == {Store: "eu", Desk: True}
+    # On a group, ``true`` in place of the mapping isolates every service that the group provides.
+    assert made["acme"].isolate is True
+    # The two stores do not clash: one is in the realm ``eu`` and the other in the group's own.
+    kernel = Kernel(made, root=tmp_path)
+    kernel.check()
+    # ``plan`` prints the realms under the plugin.
+    assert main(["plan", str(root)]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    assert "    isolate kernel_plugins:Store: eu" in printed and "    isolate kernel_plugins:Desk: a realm of its own" in printed
+    assert "    isolate: every service that its group provides" in printed
+    # A patch lays its realms over the entry's, and ``true`` for the whole entry takes the place of a mapping.
+    patch = written(tmp_path, "more.yml", "- id: desk\n  isolate:\n    kernel_plugins:Store: us\n- id: store\n  isolate: true\n")
+    patched_plugins = plugins(load(root, patch))
+    assert patched_plugins["desk"].isolate == {Store: "us", Desk: True} and patched_plugins["store"].isolate is True
+    # Without the realms, the group's store and the top's are two providers of one service.
+    plain = written(tmp_path, "plain.yml", "- id: store\n  name: kernel_plugins:StorePlugin\n- id: acme\n  name: group\n  config:\n    entries:\n      - {id: store, name: \"kernel_plugins:StorePlugin\"}\n")
+    assert main(["plan", str(plain)]) == 1 and "Clash: 'store' and 'acme/store' both provide Store" in capsys.readouterr().err
+    with pytest.raises(BadEntry, match="under 'isolate' of the entry 'desk', is not a type"):
+        plugins(load(written(tmp_path, "wrong.yml", "- id: desk\n  name: kernel_plugins:DeskPlugin\n  isolate:\n    kernel_plugins:EVENTS: true\n")))

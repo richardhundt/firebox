@@ -64,6 +64,11 @@ class Entry(BaseModel):
     """Metadata for this entry's use of a service, by the service's type
     as ``module:Class``.  For a group it holds for the plugins of the
     group.  A provider that is a factory reads it."""
+    isolate: dict[str, bool | str] | bool = {}
+    """The realms of this entry, by the service's type as ``module:Class``:
+    ``true`` for a realm of the entry's own, or the name of a realm that
+    entries share by naming it.  On a group, ``true`` in place of the
+    mapping isolates every service that a plugin of the group provides."""
     disabled: bool | None = None
     """An entry that is disabled is not mounted."""
 
@@ -114,6 +119,7 @@ def patched(entries: Sequence[Entry], patch: Sequence[Entry]) -> list[Entry]:
                 name=change.name if change.name is not None else there.name,
                 config=within(there.config, change.config),
                 intercept=laid_over(there.intercept, change.intercept),
+                isolate=laid_over(there.isolate, change.isolate) if isinstance(there.isolate, dict) and isinstance(change.isolate, dict) else (change.isolate if change.isolate != {} else there.isolate),
                 disabled=change.disabled if change.disabled is not None else there.disabled,
             )
     return list(by_id.values())
@@ -194,12 +200,16 @@ def plugins(entries: Sequence[Entry]) -> dict[str, Plugin[Any]]:
             raise BadEntry(f"the settings of '{entry.id}' ({entry.name}) do not fit: {error}") from error
         if entry.intercept:
             made[entry.id].intercept = {service(name, entry.id): settings for name, settings in entry.intercept.items()}
+        if entry.isolate is True:
+            made[entry.id].isolate = True
+        elif entry.isolate:
+            made[entry.id].isolate = {service(name, entry.id, "isolate"): value for name, value in entry.isolate.items()}
     return made
 
 
-def service(name: str, id: str) -> type:
-    """The service type that the entry *id* names as ``module:Class`` under ``intercept``."""
+def service(name: str, id: str, field: str = "intercept") -> type:
+    """The service type that the entry *id* names as ``module:Class`` under *field*."""
     found = member(name)
     if not isinstance(found, type):
-        raise BadEntry(f"'{name}', under 'intercept' of the entry '{id}', is not a type: {found!r}")
+        raise BadEntry(f"'{name}', under '{field}' of the entry '{id}', is not a type: {found!r}")
     return found

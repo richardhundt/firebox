@@ -19,7 +19,7 @@ import os
 import signal
 import sys
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
@@ -133,10 +133,18 @@ def planned(group: Group, waiting: list[str] | None = None) -> list[str]:
         lines += settings(plugin)
         for service, carried in plugin.intercept.items():
             lines.append(f"    intercept {service.__module__}:{service.__name__}: {carried}")
+        isolate = plugin.isolate
+        if isolate is True:
+            lines.append("    isolate: every service that its group provides")
+        elif isinstance(isolate, Mapping):
+            for service, realm in isolate.items():
+                lines.append(f"    isolate {service.__module__}:{service.__name__}: {'a realm of its own' if realm is True else realm}")
         declared = plugin.declared_group(group.root)
         if declared is not None:
             inner, root = declared
-            lines += planned(Group(inner, root=root, above=group, name=group.path(id)), waiting)
+            below = Group(inner, root=root, above=group, name=group.path(id))
+            below._adopt(plugin, group._fibers[id].private, plugin.isolate)
+            lines += planned(below, waiting)
     return lines
 
 
@@ -146,7 +154,10 @@ def plan(file: File, patch: Patches = None, grace: Grace = GRACE, strict: Strict
 
     A plugin that would wait, because nobody provides what it needs or because plugins need each other in a circle, is reported after the list."""
     waiting: list[str] = []
-    for line in planned(kernel_of(file, patch or [], grace), waiting):
+    kernel = kernel_of(file, patch or [], grace)
+    # Two providers of one service in one realm: a start refuses that, and so does ``plan``.
+    kernel._clashes(kernel.plugins)
+    for line in planned(kernel, waiting):
         print(line)
     for problem in waiting:
         print(f"would wait: {problem}", file=sys.stderr)
