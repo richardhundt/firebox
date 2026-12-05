@@ -168,6 +168,19 @@ class _Factory:
         self.make = make
 
 
+def unchanged(held: Plugin[Any], new: Plugin[Any], root: Path) -> bool:
+    """Whether *new* is the plugin *held* again: the same class with
+    equal settings.  For a plugin that declares its group, the plugins
+    of the group are compared in the same way, so a changed entry in a
+    file that the group includes is found."""
+    if type(held) is not type(new) or held.config != new.config:
+        return False
+    was, now = held.declared_group(root), new.declared_group(root)
+    if was is None or now is None:
+        return was is None and now is None
+    return was[1] == now[1] and was[0].keys() == now[0].keys() and all(unchanged(was[0][id], now[0][id], was[1]) for id in was[0])
+
+
 def fitting[T](service: type[T], value: object, by: str) -> T:
     """*value*, when it is an instance of *service*.  A type that
     ``isinstance`` cannot check, such as a protocol that is not
@@ -546,7 +559,9 @@ class Group:
         with the present ones by id:
 
         - a new id is added, and an id that is gone is removed;
-        - a plugin of the same class with equal settings is left alone;
+        - a plugin of the same class with equal settings is left alone,
+          unless it declares its group and a plugin of that group
+          changed: then it is replaced, with its group;
         - a plugin of the same class with other settings is asked to
           take them in place (``Plugin.reconfigure``), and replaced
           when it does not;
@@ -558,13 +573,13 @@ class Group:
         are raised for the new set before anything changes.  The result
         says what was done."""
         async with self._exclusive():
-            same = {id for id, plugin in plugins.items() if id in self.plugins and type(self.plugins[id]) is type(plugin) and self.plugins[id].config == plugin.config}
+            same = {id for id, plugin in plugins.items() if id in self.plugins and unchanged(self.plugins[id], plugin, self.root)}
             final: dict[str, Plugin[Any]] = {id: self.plugins[id] if id in same else plugin for id, plugin in plugins.items()}
             self._order(final, unmet=False)
             updated: list[str] = []
             for id, plugin in plugins.items():
                 held = self._slots.get(id)
-                if held is None or id in same or type(held.plugin) is not type(plugin) or held.state is not State.active:
+                if held is None or id in same or type(held.plugin) is not type(plugin) or held.plugin.config == plugin.config or held.state is not State.active:
                     continue
                 if await held.plugin.reconfigure(plugin.config):
                     held.plugin.config = plugin.config

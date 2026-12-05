@@ -8,7 +8,7 @@
 - The kernel fires `PluginChanged`, `PluginRemoved` and `PluginFailed`. A task that ends with an error fails its plugin. When no listener takes responsibility, `Kernel.run` ends with the error, now for the task of any plugin and not only for a task from the start. `Group.fail` ends a run with an error (#8).
 - `Events.serial(event, nearest=True)` asks the group where the event is fired first, and then the groups above.
 - The `supervisor` plugin restarts failed plugins by a policy, and a plugin asks for a restart with `RestartWanted` (#5).
-- `Group.apply` makes a new set of plugins the plugins of a running group, and `python -m firebox run` applies the deployment file again on `SIGHUP` (#3). A plugin that overrides `Plugin.reconfigure` takes new settings without being replaced (#7).
+- `Group.apply` makes a new set of plugins the plugins of a running group, and `python -m firebox run` applies the deployment file again on `SIGHUP` (#3). A `group` entry is replaced, with its whole group, when a plugin inside it changed, also in an included file. A plugin that overrides `Plugin.reconfigure` takes new settings without being replaced (#7).
 
 ## 0.2.0
 

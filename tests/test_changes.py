@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 from kernel_plugins import Store
 
-from firebox import Applied, Clash, Context, Kernel, NotDeclared, NotProvided, Plugin, PluginConfig, Provision, Standing, State
+from firebox import Applied, Clash, Context, Entry, Kernel, NotDeclared, NotProvided, Plugin, PluginConfig, Provision, Standing, State, plugins
 
 TRACE: list[str] = []
 """What happened, in order."""
@@ -136,7 +139,7 @@ async def test_kernel_37_a_plugin_provides_and_withdraws_a_service_after_its_mou
         await Kernel({"bad": Undeclared()}).start()
 
 
-async def test_kernel_38_a_group_is_given_a_new_set_of_plugins() -> None:
+async def test_kernel_38_a_group_is_given_a_new_set_of_plugins(tmp_path: Path) -> None:
     TRACE.clear()
     idle, uses = Idle(), Uses()
     kernel = Kernel({"store": StoreOf(Labelled(label="one")), "uses": uses, "a": Named(Labelled(label="a")), "idle": idle})
@@ -166,6 +169,43 @@ async def test_kernel_38_a_group_is_given_a_new_set_of_plugins() -> None:
     assert await kernel.apply({"b": Named(Labelled(label="b"))}) == Applied(added=("b",), removed=("a",))
     async with kernel:
         assert TRACE == ["b mounted as b"]
+
+    # A plugin that declares its group is the same only when the plugins of its group are.  A changed entry replaces the
+    # group, whether the entry is in the group's settings, in a file that the group includes, or in a group inside it.
+    trace = tmp_path / "trace.txt"
+    trace.write_text("")
+
+    def says(id: str, word: str) -> dict[str, object]:
+        return {"id": id, "name": "kernel_plugins:SaysPlugin", "config": {"word": word, "file": str(trace)}}
+
+    def written(file: str, *entries: dict[str, object]) -> None:
+        (tmp_path / file).write_text(yaml.safe_dump(list(entries)), encoding="utf-8")
+
+    def groups(word: str) -> dict[str, Plugin[Any]]:
+        nested = {"id": "nested", "name": "group", "config": {"include": "deep.yml"}}
+        return plugins([
+            Entry(id="included", name="group", config={"include": "inner.yml"}),
+            Entry(id="inline", name="group", config={"entries": [says("c", word)]}),
+            Entry(id="outer", name="group", config={"entries": [nested]}),
+        ])
+
+    written("inner.yml", says("a", "one"), says("b", "one"))
+    written("deep.yml", says("d", "one"))
+    kernel = Kernel(groups("one"), root=tmp_path)
+    async with kernel:
+        assert await kernel.apply(groups("one")) == Applied()
+        written("inner.yml", says("a", "two"), says("b", "one"))
+        assert await kernel.apply(groups("one")) == Applied(replaced=("included",))
+        assert await kernel.apply(groups("two")) == Applied(replaced=("inline",))
+        written("deep.yml", says("d", "two"))
+        assert await kernel.apply(groups("two")) == Applied(replaced=("outer",))
+        assert await kernel.apply(groups("two")) == Applied()
+        assert trace.read_text().splitlines() == [
+            "a says one", "b says one", "c says one", "d says one",
+            "b unmounted", "a unmounted", "a says two", "b says one",
+            "c unmounted", "c says two",
+            "d unmounted", "d says two",
+        ]
 
 
 async def test_kernel_39_a_plugin_takes_new_settings_in_place() -> None:
