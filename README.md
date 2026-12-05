@@ -180,7 +180,7 @@ await kernel.replace("store", Store2())   # the plugins that need the store are 
 await kernel.remove("tap")
 ```
 
-Each plugin is a state machine of its own: `inactive`, `loading`, `active`, `unloading` or `failed`. The kernel mounts an inactive plugin when the services it needs are provided, and unmounts an active plugin, after the plugins that depend on it, when one of those services goes away. Plugins that do not depend on each other are mounted side by side. A `mount` that raises marks that plugin as failed and leaves the rest running, at a start too; `python -m firebox run --strict` ends the run when a plugin is not active. `kernel.states()` reports the state of every plugin. `await kernel.apply(plugins)` makes a whole new set of plugins the running one with as little change as that takes, and `python -m firebox run` does this with the deployment file when it receives `SIGHUP`. A `group` entry takes its changed entries in place, so only the plugins that changed are unmounted. A plugin can revise its own entry with `ctx.revise` and `ctx.disable`, and `run` writes that change into the patch beside the root file. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#changing-a-running-group) for the rules.
+Each plugin is a state machine of its own: `inactive`, `loading`, `active`, `unloading` or `failed`. The kernel mounts an inactive plugin when the services it needs are provided, and unmounts an active plugin, after the plugins that depend on it, when one of those services goes away. Plugins that do not depend on each other are mounted side by side. A `mount` that raises marks that plugin as failed and leaves the rest running, at a start too; `python -m firebox run --strict` ends the run when a plugin is not active after the start, or fails later. `kernel.states()` reports the state of every plugin. `await kernel.apply(plugins)` makes a whole new set of plugins the running one with as little change as that takes, and `python -m firebox run` does this with the deployment file when it receives `SIGHUP`. A `group` entry takes its changed entries in place, so only the plugins that changed are unmounted. A plugin can revise its own entry with `ctx.revise` and `ctx.disable`, and `run` writes that change into the patch beside the root file. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#changing-a-running-group) for the rules.
 
 ## Services, failures and supervision
 
@@ -204,7 +204,7 @@ The built-in `hmr` plugin loads a changed source file while the deployment runs,
 
 A file that cannot be loaded, for example one with a syntax error, changes nothing: every plugin keeps running on the old code.
 
-Without a supervisor, a task that ends with an error stops the deployment with that error. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#services) for both.
+A deployment runs until it is stopped: with Ctrl-C or `SIGTERM`, or by a plugin that calls `ctx.home.finish()` when the work is done. A plugin that fails does not stop the others. With `--strict`, a plugin that fails and has no supervisor stops the deployment with its error. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#services) for both.
 
 ## The deployment file
 

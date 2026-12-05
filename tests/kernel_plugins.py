@@ -116,18 +116,19 @@ class StubbornPlugin(Plugin):
 
 
 class BriefPlugin(Plugin):
-    """Its task ends at once, which makes ``run`` stop the kernel."""
+    """Its task does its work at once, and then ends the run."""
 
     async def mount(self, ctx: Context) -> None:
         async def run() -> None:
             await asyncio.sleep(0)
+            ctx.home.finish()
 
         ctx.spawn(run)
         ctx.defer(lambda: print(f"{ctx.id} unmounted", flush=True))
 
 
 class FailingPlugin(Plugin):
-    """Its task raises at once, which makes ``run`` stop the kernel and report the error."""
+    """Its task raises at once, which makes a strict ``run`` stop the kernel and report the error."""
 
     async def mount(self, ctx: Context) -> None:
         async def run() -> None:

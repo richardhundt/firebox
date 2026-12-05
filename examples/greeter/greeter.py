@@ -49,7 +49,8 @@ class GreeterConfig(PluginConfig):
 
 
 class Greeter(Plugin[GreeterConfig]):
-    """Greets each name once, as its task, and tells of each."""
+    """Greets each name once, as its task, tells of each, and then ends
+    the run: this deployment has done its work."""
 
     needs = (NameList,)
 
@@ -60,6 +61,7 @@ class Greeter(Plugin[GreeterConfig]):
             for name in names.names:
                 print(f"{self.config.greeting}, {name}!")
                 await ctx.events.parallel(Greeted(name))
+            ctx.home.finish()
 
         ctx.spawn(run)
 

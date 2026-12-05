@@ -124,11 +124,12 @@ async def test_kernel_17_a_plugin_mounts_a_group_under_itself_and_its_plugins_st
     async with kernel:
         assert len(kernel.groups()) == 1 and kernel.groups()[0] is not group
 
-    # ``run`` waits on the tasks of the groups too: a kernel whose one task is in a group runs until that task ends.
+    # A plugin of a group ends the run of the whole kernel.
     class Once(Plugin):
         async def mount(self, ctx: Context) -> None:
             async def run() -> None:
                 TRACE.append(f"{ctx.name} ran")
+                ctx.home.finish()
 
             ctx.spawn(run)
 

@@ -95,10 +95,7 @@ class Supervisor(Plugin[SupervisorConfig]):
         logger.error("the supervisor '%s' gives up on '%s' after %s restarts within %s seconds", self._id, failed.name, self.config.restarts, self.config.within)
         if self.config.give_up == "leave":
             return True
-        if failed.task:
-            # Nobody is responsible, so the kernel ends the run with the error.
-            return None
-        # A failed mount does not end a run by itself, so the supervisor ends it.
+        # A failed plugin does not end a run by itself, so the supervisor ends it.
         failed.group.fail(failed.error)
         return True
 

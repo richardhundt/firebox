@@ -10,7 +10,7 @@
         ...
 
     python -m firebox plan firebox.yml      # what would be mounted, in which order
-    python -m firebox run firebox.yml       # mount, run until a task ends, unmount
+    python -m firebox run firebox.yml       # mount, run until it is stopped, unmount
 
 Five things, after Cordis, a plugin framework for JavaScript:
 
@@ -52,11 +52,11 @@ from firebox.config import GROUP, BadEntry, Entry, beside, laid_over, load, memb
 from firebox.events import Around, Asked, Events, Next, Off, Told, answered
 from firebox.group import GroupConfig, GroupOf
 from firebox.hmr import Hmr, HmrConfig, ModulesReloaded, Reloaded, Reloader, ReloadFailed, ReloadRefused, RestartNeeded, WatcherMissing
-from firebox.kernel import GRACE, Clash, Cycle, Group, Kernel, NoSuchPlugin, NotActive, NothingToRun, NotProvided, PluginChanged, PluginFailed, PluginRemoved, PluginRevised, Status, State, Taken, Unmet
+from firebox.kernel import GRACE, Clash, Cycle, Group, Kernel, NoSuchPlugin, NotActive, NotProvided, PluginChanged, PluginFailed, PluginRemoved, PluginRevised, Status, State, Taken, Unmet
 from firebox.plugin import Applied, Consumer, Context, NotDeclared, Plugin, PluginConfig, Providing, Provision, WrongService
 from firebox.supervisor import RestartWanted, Supervisor, SupervisorConfig
 
 __all__ = [
-    "Applied", "Around", "Asked", "BadEntry", "Clash", "Consumer", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Hmr", "HmrConfig", "Kernel", "ModulesReloaded", "Next", "NoSuchPlugin", "NotActive", "NotDeclared", "NotProvided", "NothingToRun", "Off", "Plugin", "PluginChanged", "PluginConfig", "PluginFailed", "PluginRemoved", "PluginRevised", "Providing", "Provision", "ReloadFailed", "ReloadRefused", "Reloaded", "Reloader", "RestartNeeded", "RestartWanted", "Status", "State", "Supervisor", "SupervisorConfig", "Taken", "Told", "Unmet", "WatcherMissing", "WrongService",
+    "Applied", "Around", "Asked", "BadEntry", "Clash", "Consumer", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Hmr", "HmrConfig", "Kernel", "ModulesReloaded", "Next", "NoSuchPlugin", "NotActive", "NotDeclared", "NotProvided", "Off", "Plugin", "PluginChanged", "PluginConfig", "PluginFailed", "PluginRemoved", "PluginRevised", "Providing", "Provision", "ReloadFailed", "ReloadRefused", "Reloaded", "Reloader", "RestartNeeded", "RestartWanted", "Status", "State", "Supervisor", "SupervisorConfig", "Taken", "Told", "Unmet", "WatcherMissing", "WrongService",
     "answered", "beside", "laid_over", "load", "member", "patched", "plugins", "read", "resolve",
 ]

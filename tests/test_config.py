@@ -181,10 +181,12 @@ def test_config_6_the_commands_plan_and_run(tmp_path: Path, capsys: pytest.Captu
     capsys.readouterr()
     assert main(["run", str(root), "--patch", str(patch), "--strict"]) == 1
     assert "NotActive: not every plugin is active: 'desk' waits for Store" in capsys.readouterr().err
-    # Neither plugin has a task, so there is nothing to run: it is said, and everything is unmounted.
+    # A run lasts until it is ended.  Here a plugin ends it when its work is done: everything is unmounted, and the status is 0.
     EVENTS.clear()
-    assert main(["run", str(root)]) == 1 and "NothingToRun" in capsys.readouterr().err
+    three = written(tmp_path, "three.yml", "- id: desk\n  name: kernel_plugins:DeskPlugin\n- id: store\n  name: kernel_plugins:StorePlugin\n- id: brief\n  name: kernel_plugins:BriefPlugin\n")
+    assert main(["run", str(three)]) == 0
     assert EVENTS == ["store mounted", "desk mounted", "desk unmounted", "store unmounted"]
+    capsys.readouterr()
     assert main(["plan", str(tmp_path / "nowhere.yml")]) == 1 and "FileNotFoundError" in capsys.readouterr().err
 
 
@@ -207,10 +209,10 @@ def test_config_8_run_ends_the_process_when_a_task_ignores_cancellation(tmp_path
     here = Path(__file__).parent
     environment = os.environ | {"PYTHONPATH": os.pathsep.join([str(here.parent / "src"), str(here)])}
 
-    def run(text: str) -> subprocess.CompletedProcess[str]:
+    def run(text: str, *more: str) -> subprocess.CompletedProcess[str]:
         root = written(tmp_path, "firebox.yml", text)
         # Without the exit the process would wait for the stubborn task for ever: the time limit makes that a failure.
-        return subprocess.run([sys.executable, "-m", "firebox", "run", str(root), "--grace", "0.1"], env=environment, capture_output=True, text=True, timeout=30)
+        return subprocess.run([sys.executable, "-m", "firebox", "run", str(root), "--grace", "0.1", *more], env=environment, capture_output=True, text=True, timeout=30)
 
     ended = run("- id: stubborn\n  name: kernel_plugins:StubbornPlugin\n- id: brief\n  name: kernel_plugins:BriefPlugin\n")
     assert ended.returncode == 1
@@ -218,8 +220,8 @@ def test_config_8_run_ends_the_process_when_a_task_ignores_cancellation(tmp_path
     assert ended.stdout.splitlines() == ["brief unmounted", "stubborn unmounted"]
     assert "the task of 'stubborn' did not end when it was cancelled" in ended.stderr
     assert ended.stderr.splitlines()[-1] == "python -m firebox: ending the process, because these tasks did not end when they were cancelled: stubborn"
-    # An error that stopped the kernel is still reported, before that line.
-    failed = run("- id: stubborn\n  name: kernel_plugins:StubbornPlugin\n- id: failing\n  name: kernel_plugins:FailingPlugin\n")
+    # An error that stopped the kernel is still reported, before that line.  A task's error stops a strict run.
+    failed = run("- id: stubborn\n  name: kernel_plugins:StubbornPlugin\n- id: failing\n  name: kernel_plugins:FailingPlugin\n", "--strict")
     assert failed.returncode == 1 and failed.stderr.splitlines()[-2:] == [
         "ValueError: broken",
         "python -m firebox: ending the process, because these tasks did not end when they were cancelled: stubborn",
@@ -395,3 +397,28 @@ def test_config_13_an_entry_names_the_realms_of_its_services(tmp_path: Path, cap
     assert main(["plan", str(plain)]) == 1 and "Clash: 'store' and 'acme/store' both provide Store" in capsys.readouterr().err
     with pytest.raises(BadEntry, match="under 'isolate' of the entry 'desk', is not a type"):
         plugins(load(written(tmp_path, "wrong.yml", "- id: desk\n  name: kernel_plugins:DeskPlugin\n  isolate:\n    kernel_plugins:EVENTS: true\n")))
+
+
+def test_config_14_run_unmounts_everything_on_a_signal_to_stop(tmp_path: Path) -> None:
+    here = Path(__file__).parent
+    environment = os.environ | {"PYTHONPATH": os.pathsep.join([str(here.parent / "src"), str(here)])}
+    for number, sent in enumerate((signal.SIGTERM, signal.SIGINT)):
+        trace = tmp_path / f"trace{number}.txt"
+        trace.write_text("")
+        root = written(tmp_path, f"firebox{number}.yml", f"- id: a\n  name: kernel_plugins:SaysPlugin\n  config: {{word: one, file: {trace}}}\n")
+        process = subprocess.Popen([sys.executable, "-m", "firebox", "run", str(root)], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            # The limit makes a deployment that does not start a failure, and not a hang.
+            deadline = time.monotonic() + 20
+            while trace.read_text().splitlines() != ["a says one"]:
+                assert time.monotonic() < deadline, trace.read_text()
+                time.sleep(0.02)
+            # A process manager stops a process with SIGTERM, and a person with Ctrl-C.  Both end the run: the task
+            # is asked to end, the plugin is unmounted, and the status is 0.
+            process.send_signal(sent)
+            assert process.wait(timeout=20) == 0
+            assert trace.read_text().splitlines() == ["a says one", "a unmounted"]
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=20)

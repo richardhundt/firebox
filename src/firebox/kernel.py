@@ -4,7 +4,7 @@ provided, and unmounts it when one of them goes.
     async with Kernel({"store": Store(...), "app": WebApp()}) as kernel:
         app = kernel.get(App)
 
-    await Kernel(plugins).run()        # until a task of a plugin ends
+    await Kernel(plugins).run()        # until a plugin ends the run, or the caller cancels it
 
 Each plugin of a group is run as a **fiber**, a state machine of its own,
 after Cordis (arXiv 2608.25512, sections 4.2 and 5.1.3; none of Cordis's
@@ -81,10 +81,6 @@ class Cycle(ValueError):
 class NotProvided(LookupError):
     """A plugin did not provide a service that it says it provides, or a
     service was asked for that is not there."""
-
-
-class NothingToRun(RuntimeError):
-    """No plugin has a task, so there is nothing to wait for."""
 
 
 class NotActive(RuntimeError):
@@ -443,11 +439,13 @@ class Group:
         Such a task is not ended with its plugin: it ends when it returns."""
         self._clock = 0
         self._ended: set[asyncio.Task[None]] = set()
-        """The tasks that the kernel itself ended.  ``Kernel.run`` does not stop for them."""
+        """The tasks that the kernel itself ended: their end is not a plugin's failure."""
         self._chores: set[asyncio.Task[None]] = set()
         """What the kernel does in the background: handling a task that failed."""
-        self._watched: set[asyncio.Task[None]] = set()
         self._stop_request: asyncio.Event | None = None
+        """Set while ``Kernel.run`` waits: what ends the run sets it."""
+        self._strict_run = False
+        """Whether ``Kernel.run`` waits under ``strict``: a plugin that fails then ends the run."""
         self._stop_error: BaseException | None = None
 
     def path(self, id: str) -> str:
@@ -852,7 +850,6 @@ class Group:
             await self._changed()
             if fiber.state is State.inactive and not fiber.retired:
                 self._tell_of(PluginChanged(self, id, self.path(id), State.inactive))
-            self._nothing_left()
         return self._status(fiber)
 
     async def remove(self, id: str) -> None:
@@ -875,7 +872,6 @@ class Group:
             # A plugin that read the removed plugin's service may now read the one of a group above.
             await self._changed()
             self._tell_of(PluginRemoved(self, id, self.path(id)))
-            self._nothing_left()
 
     async def replace(self, id: str, plugin: Plugin[Any]) -> Status:
         """Put *plugin* in the place of the plugin under *id*.
@@ -894,7 +890,6 @@ class Group:
         fiber = self._fibers[id] = _Fiber(self, id, plugin)
         if self._live:
             await self._changed()
-            self._nothing_left()
         return self._status(fiber)
 
     async def apply(self, plugins: Mapping[str, Plugin[Any]]) -> Applied:
@@ -976,7 +971,6 @@ class Group:
             for id in (*added, *replaced):
                 if self._fibers[id].state is State.inactive:
                     self._tell_of(PluginChanged(self, id, self.path(id), State.inactive))
-            self._nothing_left()
         return Applied(tuple(added), tuple(removed), tuple(replaced), tuple(updated), tuple(intercepted)) + result
 
     async def revise(self, id: str, config: PluginConfig) -> Status:
@@ -1084,15 +1078,15 @@ class Group:
         self._chore(self._ask(fiber, error, task=task))
 
     async def _ask(self, fiber: _Fiber, error: BaseException, *, task: bool) -> None:
-        """Ask who takes responsibility for a plugin that failed.  When a
-        task failed and nobody does, ``Kernel.run`` stops and raises the
-        error."""
+        """Ask who takes responsibility for a plugin that failed.  When
+        nobody does, the plugin stays failed and the others keep running;
+        a strict ``Kernel.run`` stops and raises the error."""
         try:
             answer = await self.events.serial(PluginFailed(self, fiber.id, fiber.name, error, task), nearest=True)
         except Exception:
             logger.exception("a listener of PluginFailed raised")
             answer = False
-        if task and answer is not True:
+        if answer is not True and self._top()._strict_run:
             self._top()._request_stop(error)
 
     def _tell_of(self, event: Told) -> None:
@@ -1110,9 +1104,7 @@ class Group:
             return
         error = task.exception()
         if error is None:
-            # It ended by itself.  ``Kernel.run`` runs until a task of the start does that.
-            if task in top._watched:
-                top._request_stop(None)
+            # It ended by itself.  That ends nothing: its plugin stays mounted.
             return
         self._chore(self._task_failed(ctx, error))
 
@@ -1120,22 +1112,17 @@ class Group:
         """A task of the plugin of *ctx* ended with *error*.  The kernel
         unmounts the plugin, after the plugins that depend on it, marks
         it as failed, and asks who takes responsibility.  When nobody
-        does, ``Kernel.run`` stops and raises the error."""
+        does, the plugin stays failed, and a strict ``Kernel.run`` stops
+        and raises the error."""
         top = self._top()
         fiber = self._fibers.get(ctx.id)
         if fiber is None or fiber.ctx is not ctx or fiber.state is not State.active or not isinstance(error, Exception):
             # The plugin was unmounted in the meantime: there is nothing left to undo.
             logger.error("a task of '%s' ended with an error: %s: %s", ctx.name, type(error).__name__, error)
-            top._request_stop(error)
+            if top._strict_run:
+                top._request_stop(error)
             return
         await self._fault(fiber, error, task=True)
-
-    def _nothing_left(self) -> None:
-        """After a change that a caller asked for: when ``Kernel.run`` is
-        running and no task is left, there is nothing to run any more."""
-        top = self._top()
-        if top._stop_request is not None and top.started and len(top.tasks()) == 0:
-            top._request_stop(NothingToRun("the kernel ended every task, and no plugin has started another: there is nothing left to run"))
 
     def _request_stop(self, error: BaseException | None) -> None:
         """Ask ``Kernel.run`` to stop, and to raise *error* when there is one."""
@@ -1149,6 +1136,12 @@ class Group:
         the error is raised.  A plugin that gives up on the deployment
         calls this.  Without ``Kernel.run``, nothing happens."""
         self._top()._request_stop(error)
+
+    def finish(self) -> None:
+        """End ``Kernel.run`` without an error: everything is unmounted,
+        and ``run`` returns.  A plugin whose deployment has done its work
+        calls this.  Without ``Kernel.run``, nothing happens."""
+        self._top()._request_stop(None)
 
     async def _end_tasks_of(self, ctx: Context) -> None:
         """End the tasks that the plugin of *ctx* spawned, the last one
@@ -1281,7 +1274,6 @@ class Group:
             take()
         if self._live:
             await self._changed()
-            self._nothing_left()
 
     def intercept(self, service: type, settings: Mapping[str, Any]) -> Callable[[], None]:
         """Attach *settings* to the use of *service* by the plugins of
@@ -1396,41 +1388,39 @@ class Group:
 
 
 class Kernel(Group):
-    """The group at the top: the plugins of a deployment.  ``run`` waits
-    on their tasks."""
+    """The group at the top: the plugins of a deployment.  ``run`` starts
+    it, waits until the run is ended, and stops it."""
 
     def __init__(self, plugins: Mapping[str, Plugin[Any]], *, root: str | Path = ".", grace: float = GRACE) -> None:
         super().__init__(plugins, root=root, grace=grace)
 
     async def run(self, *, strict: bool = False) -> None:
-        """Start, run until something ends the run, and stop.  With
-        *strict*, a plugin that is not active after the start ends the
-        run with ``NotActive``, which lists each such plugin and why.
-        Three things end a run:
+        """Start, wait until the run is ended, and stop.  These end a run:
 
-        - a task that was started at the start ends by itself without an
-          error;
-        - a task of any plugin ends with an error, and no listener of
-          ``PluginFailed`` takes responsibility: the error is raised after
+        - a plugin calls ``finish``: ``run`` returns;
+        - a plugin calls ``fail``: ``run`` raises the error, after
           everything is unmounted;
-        - a plugin calls ``fail``.
+        - the caller cancels the task that awaits ``run``.
 
-        A task that the kernel ended, because its plugin was unmounted
-        while the kernel ran, does not end the run.  When the kernel has
-        ended every task and none is left, there is nothing to run."""
+        A task that ends does not end the run, and neither does a plugin
+        that fails: the plugin stays failed, and the others keep running.
+
+        With *strict*, every plugin must be mounted.  A plugin that is not
+        active after the start ends the run with ``NotActive``, which
+        lists each such plugin and why.  A plugin that fails later, in
+        its ``mount`` or in a task, ends the run with its error, unless a
+        listener of ``PluginFailed`` takes responsibility for it."""
         self._stop_request = asyncio.Event()
         self._stop_error = None
         try:
             await self.start(strict=strict)
             try:
-                self._watched = set(self.tasks())
-                if len(self._watched) == 0:
-                    raise NothingToRun("no plugin has a task: there is nothing to run")
+                self._strict_run = strict
                 await self._stop_request.wait()
             finally:
                 await self.stop()
         finally:
             self._stop_request = None
-            self._watched = set()
+            self._strict_run = False
         if self._stop_error is not None:
             raise self._stop_error

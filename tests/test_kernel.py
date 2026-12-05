@@ -9,7 +9,7 @@ import time
 import pytest
 from kernel_plugins import Bell, Desk, Fails, Needs, NeedsDesk, Provides, Recorded, Store
 
-from firebox import GRACE, Clash, Context, Cycle, Kernel, NotActive, NotDeclared, NothingToRun, NotProvided, Plugin, State, Status, Unmet
+from firebox import GRACE, Clash, Context, Cycle, Kernel, NotActive, NotDeclared, NotProvided, Plugin, State, Status, Unmet
 
 
 async def test_kernel_1_plugins_are_mounted_in_the_order_of_what_they_need_and_unmounted_in_the_reverse() -> None:
@@ -179,7 +179,7 @@ async def test_kernel_6_a_task_starts_when_every_plugin_is_mounted_and_ends_befo
     # Neither had to be given up on, and nothing waited for the grace.
     assert caplog.records == [] and time.monotonic() - began < 2
 
-    # ``run`` waits for the first task that ends, unmounts, and raises what the task raised.
+    # ``run`` lasts until it is ended.  A task that ends by itself does not end it.
     class Ends(Recorded):
         async def mount(self, ctx: Context) -> None:
             async def once() -> None:
@@ -187,23 +187,48 @@ async def test_kernel_6_a_task_starts_when_every_plugin_is_mounted_and_ends_befo
 
             ctx.spawn(once)
 
-    class Breaks(Recorded):
+    class Finishes(Recorded):
         async def mount(self, ctx: Context) -> None:
             async def once() -> None:
-                raise OSError("the port is taken")
+                self.events.append("done")
+                ctx.home.finish()
 
             ctx.spawn(once)
-            ctx.defer(lambda: self.events.append("breaks unmounted"))
+
+    class GivesUp(Recorded):
+        async def mount(self, ctx: Context) -> None:
+            async def once() -> None:
+                ctx.home.fail(OSError("the port is taken"))
+
+            ctx.spawn(once)
+            ctx.defer(lambda: self.events.append("gives up unmounted"))
 
     events.clear()
-    await Kernel({"ends": Ends(events), "watch": Watches(events)}).run()
+    running = asyncio.create_task(Kernel({"ends": Ends(events), "watch": Watches(events)}).run())
+    await asyncio.sleep(0.05)
+    assert events == ["watch mounted", "ran"] and not running.done()
+    # The caller ends the run by cancelling it: everything is unmounted.
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
     assert events == ["watch mounted", "ran", "watch cancelled"]
+    # A plugin ends the run with ``finish``: ``run`` returns.
+    events.clear()
+    async with asyncio.timeout(5):
+        await Kernel({"finishes": Finishes(events), "watch": Watches(events)}).run()
+    assert events == ["watch mounted", "done", "watch cancelled"]
+    # A plugin ends the run with ``fail``: ``run`` raises the error, after everything is unmounted.
     events.clear()
     with pytest.raises(OSError, match="the port is taken"):
-        await Kernel({"breaks": Breaks(events)}).run()
-    assert events == ["breaks unmounted"]
-    with pytest.raises(NothingToRun):
-        await Kernel({"store": Provides(events)}).run()
+        await asyncio.wait_for(Kernel({"gives up": GivesUp(events)}).run(), 5)
+    assert events == ["gives up unmounted"]
+    # A kernel whose plugins have no task runs as well, until it is ended.
+    kernel = Kernel({"store": Provides(events)})
+    running = asyncio.create_task(kernel.run())
+    await asyncio.sleep(0.05)
+    assert kernel.started and not running.done()
+    kernel.finish()
+    await asyncio.wait_for(running, 5)
     assert events[-1] == "store closed"
 
 

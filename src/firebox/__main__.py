@@ -1,11 +1,12 @@
 """A deployment from a shell.
 
     python -m firebox plan firebox.yml          # what would be mounted, in which order
-    python -m firebox run firebox.yml           # mount, run until a task ends, unmount
+    python -m firebox run firebox.yml           # mount, run until it is stopped, unmount
     python -m firebox run firebox.yml --patch local.yml
 
 ``run`` writes what the plugins log to the standard error, from the level
-``--log`` up: ``info`` when none is given.  On ``SIGHUP``, ``run`` reads the
+``--log`` up: ``info`` when none is given.  ``SIGINT`` and ``SIGTERM`` end the
+run: everything is unmounted, and the status is 0.  On ``SIGHUP``, ``run`` reads the
 deployment file again and applies it to the running kernel.  When a task ignores
 cancellation, ``run`` ends the process itself with status 1 after everything
 else is unmounted.  The commands are Typer's.
@@ -173,9 +174,11 @@ def run(
     log: Annotated[Level, typer.Option(help="The level from which what the plugins log is written.")] = Level.info,
     strict: Strict = False,
 ) -> None:
-    """Mount the plugins, run until a task of one ends, and unmount them.
+    """Mount the plugins, run until the run is stopped, and unmount them.
 
-    A plugin that cannot be mounted does not stop the start: it waits, or it is failed, and the log says so.  With --strict such a plugin ends the run."""
+    Ctrl-C or SIGTERM stops the run.  A plugin ends it with finish() or fail(error).
+
+    A plugin that cannot be mounted does not stop the start: it waits, or it is failed, and the log says so.  With --strict such a plugin ends the run, and so does a plugin that fails later."""
     kernel = kernel_of(file, patch or [], grace)
     # Does nothing when the program that calls this has set up its logging already.
     logging.basicConfig(level=log.value.upper(), format="%(levelname)s %(name)s: %(message)s")
@@ -209,14 +212,24 @@ def run(
             logger.info("'%s' %s: written to %s", change.name, "disabled itself" if change.config is None else "revised its settings", where)
 
         kernel.events.on(PluginRevised, revised)
+        loop = asyncio.get_running_loop()
         hangup = getattr(signal, "SIGHUP", None)
         if hangup is not None:
-            asyncio.get_running_loop().add_signal_handler(hangup, reloaded)
+            loop.add_signal_handler(hangup, reloaded)
+        # A process manager stops a process with SIGTERM: the run ends as on Ctrl-C, and everything is unmounted.
+        terminated = True
+        try:
+            loop.add_signal_handler(signal.SIGTERM, kernel.finish)
+        except NotImplementedError:
+            # An event loop without signal handlers (Windows): SIGTERM ends the process as before.
+            terminated = False
         try:
             await kernel.run(strict=strict)
         finally:
             if hangup is not None:
-                asyncio.get_running_loop().remove_signal_handler(hangup)
+                loop.remove_signal_handler(hangup)
+            if terminated:
+                loop.remove_signal_handler(signal.SIGTERM)
             for task in list(reloads):
                 task.cancel()
 

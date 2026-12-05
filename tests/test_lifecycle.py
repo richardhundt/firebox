@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from kernel_plugins import Bell, Desk, Store
 
-from firebox import Clash, Context, Cycle, Group, Kernel, NoSuchPlugin, NothingToRun, Plugin, Status, State, Taken, Unmet
+from firebox import Clash, Context, Cycle, Group, Kernel, NoSuchPlugin, Plugin, Status, State, Taken, Unmet
 
 TRACE: list[str] = []
 """What happened to the plugins below, in order, each by its name with its group's."""
@@ -359,20 +359,26 @@ async def test_kernel_27_a_plugin_is_mounted_again_when_another_plugin_comes_to_
         assert group.states() == {"uses": ACTIVE}
 
 
-async def test_kernel_28_run_does_not_stop_for_a_task_that_the_kernel_ended() -> None:
+async def test_kernel_28_run_does_not_stop_when_a_task_ends_or_none_is_left() -> None:
     TRACE.clear()
     kernel = Kernel({"store": HasStore(), "uses": Uses(), "manager": Manager()})
-    # A kernel that stopped for the task of ``uses`` would not reach the manager's end: the limit makes a hang a failure.
-    async with asyncio.timeout(5):
-        await kernel.run()
-    assert TRACE.index("uses ends") < TRACE.index("manager removed the store") < TRACE.index("manager ends")
-    # The store is gone for good, so the plugin that needs it still waits.
-    assert kernel.states() == {"uses": Status(State.inactive, (Store,)), "manager": INACTIVE}
-
-    # When the kernel has ended every task that there was, and no plugin has started another, there is nothing left to run.
-    kernel = Kernel({"store": HasStore(), "uses": Uses()})
     running = asyncio.create_task(kernel.run())
-    await asyncio.sleep(0.01)
-    await kernel.remove("uses")
-    with pytest.raises(NothingToRun):
-        await asyncio.wait_for(running, 5)
+    async with asyncio.timeout(5):
+        while "manager ends" not in TRACE:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.02)
+    # The kernel ended the task of ``uses`` when the manager removed the store, and the manager's task ended by itself.
+    # Neither ends the run.
+    assert TRACE.index("uses ends") < TRACE.index("manager removed the store") < TRACE.index("manager ends") and not running.done()
+    # The store is gone for good, so the plugin that needs it waits, and the manager stays mounted without a task.
+    assert kernel.states() == {"uses": Status(State.inactive, (Store,)), "manager": ACTIVE}
+
+    # When no plugin with a task is left, the run goes on as well: a plugin can be added to it.
+    await kernel.remove("manager")
+    await asyncio.sleep(0.02)
+    assert kernel.tasks() == [] and not running.done()
+    assert await kernel.add("store", HasStore()) == ACTIVE
+    await settled()
+    assert kernel.states() == {"uses": ACTIVE, "store": ACTIVE}
+    kernel.finish()
+    await asyncio.wait_for(running, 5)

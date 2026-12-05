@@ -195,34 +195,61 @@ async def test_kernel_33_the_kernel_fires_an_event_when_a_plugin_changes_state(c
 
 
 async def test_kernel_34_a_task_that_ends_with_an_error_fails_its_plugin() -> None:
-    # Nobody takes responsibility: the run ends with the error, after everything is unmounted.
+    # Nobody takes responsibility: the plugin stays failed, its dependent waits, and the other plugins keep running.
     TRACE.clear()
     crashes = Crashes()
     kernel = Kernel({"store": crashes, "uses": Uses(), "idle": Idle()})
     running = asyncio.create_task(kernel.run())
     await until(lambda: kernel.started)
     crashes.go.set()
+    await until(lambda: kernel.states()["store"].state is State.failed)
+    await asyncio.sleep(0.02)
+    states = kernel.states()
+    assert isinstance(states["store"].error, OSError) and states["uses"].state is State.inactive and states["idle"].state is State.active
+    # The plugin that depends on the failed plugin was unmounted before it.
+    assert TRACE == ["uses unmounted", "store unmounted"] and not running.done()
+    # A plugin ends the run without an error.
+    kernel.finish()
+    await asyncio.wait_for(running, 5)
+
+    # Under ``strict``, the run ends with the error, after everything is unmounted.
+    TRACE.clear()
+    crashes = Crashes()
+    kernel = Kernel({"store": crashes, "uses": Uses(), "idle": Idle()})
+    running = asyncio.create_task(kernel.run(strict=True))
+    await until(lambda: kernel.started)
+    crashes.go.set()
     with pytest.raises(OSError, match="the disk is gone"):
         await asyncio.wait_for(running, 5)
-    # The plugin that depends on the failed plugin was unmounted before it.
     assert TRACE == ["uses unmounted", "store unmounted"]
 
-    # The same holds for a plugin that was added after the start.
+    # The same holds for a plugin that was added after the start: for its task, and for a ``mount`` that raises.
     TRACE.clear()
     late = Crashes()
     kernel = Kernel({"idle": Idle()})
-    running = asyncio.create_task(kernel.run())
+    running = asyncio.create_task(kernel.run(strict=True))
     await until(lambda: kernel.started)
     await kernel.add("store", late)
     late.go.set()
     with pytest.raises(OSError, match="the disk is gone"):
         await asyncio.wait_for(running, 5)
 
-    # A listener takes responsibility: the plugin is failed and unmounted, its dependent waits, and the run goes on.
+    class NeverMounts(Plugin):
+        async def mount(self, ctx: Context) -> None:
+            raise RuntimeError("no licence")
+
+    kernel = Kernel({"idle": Idle()})
+    running = asyncio.create_task(kernel.run(strict=True))
+    await until(lambda: kernel.started)
+    assert (await kernel.add("never", NeverMounts())).state is State.failed
+    with pytest.raises(RuntimeError, match="no licence"):
+        await asyncio.wait_for(running, 5)
+
+    # A listener takes responsibility: the plugin is failed and unmounted, its dependent waits, and a strict run goes on.
     TRACE.clear()
     crashes = Crashes()
     kernel = Kernel({"answers": Answers("top"), "store": crashes, "uses": Uses(), "idle": Idle()})
-    running = asyncio.create_task(kernel.run())
+    running = asyncio.create_task(kernel.run(strict=True))
     await until(lambda: kernel.started)
     crashes.go.set()
     await until(lambda: "top asked about store, task=True" in TRACE)
