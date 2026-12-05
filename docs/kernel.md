@@ -73,7 +73,7 @@ Firebox has no knowledge of the application that is built on it. To make a libra
 | `ctx.intercept(Service, settings)` | Attaches settings to the use of a service by the plugins of this plugin's group and of the groups below ("Services"). |
 | `await ctx.enter(manager)` | Enters a sync or async context manager, and exits it at unmount. |
 | `ctx.defer(undo)` | Calls a sync or async function at unmount. |
-| `ctx.ready(callback)` | Registers a sync or async callback. The kernel calls it when every plugin is mounted and before any task starts. Use it for work that depends on what other plugins registered. Everything that the callback does through the context is also undone at unmount. |
+| `ctx.ready(callback)` | Registers a sync or async callback. At a start, the kernel calls it when every plugin is mounted and before any task starts. For a plugin that is mounted later, the kernel calls it right after the plugin's `mount`. Do not use it to read once what other plugins registered with a service: a plugin that is mounted later is missed ("Services"). Everything that the callback does through the context is also undone at unmount. |
 | `ctx.spawn(run, stop=...)` | Runs a coroutine as a task. Tasks start after every plugin is mounted and every `ctx.ready` callback has run. When the kernel stops, it calls `stop`, and the task has the grace period to end before the kernel cancels it. A task with no `stop` is cancelled at once. The kernel ends every task before it unmounts any plugin ("Starting and stopping"). |
 | `ctx.on(Event, listener)` | Registers a listener for one event class until unmount ("Events"). With `prepend=True`, the listener is called before the listeners that are already registered. |
 | `ctx.events` | The event bus of the plugin's group. A plugin fires its own events here. |
@@ -136,7 +136,7 @@ Each plugin of a group has a state:
 | `active` | Mounted. |
 | `failed` | The plugin's `mount` raised after the start. The kernel does not mount the plugin again until it is replaced. |
 
-`group.states()` returns the state of each plugin. For a pending plugin it also returns the services that the plugin waits for. For a failed plugin it also returns the error.
+`group.states()` returns a dict from each plugin's id to a `Standing`. A `Standing` has three fields: `state` (`State.pending`, `State.active` or `State.failed`), `waits` (the service types that a pending plugin waits for) and `error` (the exception that a failed plugin failed with). `group.plugins` is a dict from each id to the plugin object, in the order of the entries.
 
 The kernel keeps each plugin's state in step with the services that are provided:
 
@@ -187,6 +187,8 @@ The same holds for a plugin whose provider was removed: it is pending, and waits
 ## Services
 
 This section says how a service gets from the plugin that provides it to a plugin that needs it.
+
+**A service must accept a registration at any time.** Plugins come and go while the kernel runs, so a provider cannot know when the last plugin has registered with its service. A service that other plugins register with, for example for routes, handlers or tools, must apply each registration when it is made, and it must remove the registration when the registering plugin is unmounted, whatever the order. A provider that reads its registrations once, in a `ctx.ready` callback or when its task starts, misses every plugin that is mounted later. After a `replace` it misses the plugins that depend on it as well, because the kernel mounts them after it. The Cordis paper makes this an obligation on the provider (section 3.4.2): the operations that a service offers must commute. Its example of a service that meets the obligation is a table in which each registration is an entry of its own. Its example of one that does not is an ordered chain of middleware.
 
 **A service type is a class or a protocol.** `ctx.provide` checks that the object is an instance of the service type and raises `WrongService` when it is not. A `typing.Protocol` works as a service type, so a plugin can depend on an interface and not on an implementation. The kernel can check a protocol only if it is decorated with `@runtime_checkable`. For a protocol without that decorator, the kernel accepts any object and leaves the check to the type checker.
 
@@ -452,7 +454,7 @@ Each rule has a test of the same number in `tests/`.
 
 - **The provider decides whether a service is shared.** Whether an object can be shared is a property of the service. A consumer calls `ctx.get` in both cases. *Cost:* a consumer cannot ask for an object of its own from a provider that shares one.
 - **A factory is named by a keyword, `factory=`.** A class is callable and so are some objects, so the kernel cannot tell a factory from a service by looking at it.
-- **The kernel hands a service to a plugin once, when it mounts the plugin.** Cordis intercepts each read of `ctx.service` through a JavaScript proxy. A Python plugin calls `ctx.get` in `mount` and keeps the object, so the kernel would have to hand out an object proxy, such as the one in the `wrapt` package, to change that object later. Firebox does not use one. When a provider changes, the kernel mounts each consumer again, because the consumer built its state on the old object, and a proxy does not remove that restart. A proxy would save a restart only for a new hook around the same object. *Cost:* a new factory, setting or hook reaches a running plugin only when that plugin is replaced.
+- **A plugin reads the service that it was mounted against, until it is unmounted.** Cordis does the same: a component reads the same bindings for as long as it is loaded, and it is loaded again when the provider of one of its services changes (the Cordis paper, section 5.1.3). What Cordis reads at each use is the interception metadata, so a change of that metadata needs no reload there (section 5.2.1). Firebox reads the `ctx.intercept` settings once, when it mounts the consumer. *Cost:* a new setting or hook reaches a running plugin only when that plugin is replaced. This is a gap to Cordis that is still open, and not a design decision.
 - **The kernel checks the service type when it can.** `isinstance` finds a plugin that provides the wrong object at once. A protocol that is not runtime-checkable is left to the type checker, as Python does.
 - **A plugin says explicitly that a service comes later.** `ctx.later` keeps `NotProvided` for a plugin that simply forgot to provide. Cordis has no such check: there a declared service that never arrives leaves its dependents waiting.
 - **A plugin that declares a need for the group it mounts is a consumer too.** The kernel hands it the service, and a factory makes an object for it. *Cost:* one object that nobody uses.
@@ -466,8 +468,8 @@ Each rule has a test of the same number in `tests/`.
 
 ### Starting
 
-- **A task starts only after every plugin is mounted.** For example, a plugin's web-server task serves an app to which every other plugin has already added its routes, whatever the order of the entries in the deployment file. A plugin that is mounted after the start has its tasks started at once.
-- **`ctx.ready` registers a callback; there is no second lifecycle method.** A plugin that depends on what other plugins registered reads it in its `ctx.ready` callback, so the order of the entries does not matter. *Cost:* a failing callback is one more way for a deployment to fail before its tasks start.
+- **At a start, a task starts only after every plugin is mounted.** The `ctx.ready` callbacks run between the last mount and the first task. After the start, the kernel calls a plugin's callbacks and starts its tasks right after the plugin's own `mount`, as Koishi calls a `ready` listener at once when the application has started. A task must therefore not assume that every plugin which uses its service is mounted ("Services").
+- **`ctx.ready` registers a callback; there is no second lifecycle method.** *Cost:* a failing callback is one more way for a deployment to fail before its tasks start.
 
 ### Stopping
 
@@ -516,7 +518,7 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 | The loader replaces modules whose source changed | Not built, and not planned. A reloaded Python module yields new classes, and a service is identified by its class. |
 | A component that failed is not retried until it is revised | The same in the kernel. The `supervisor` plugin restarts failed plugins by a policy, which Cordis does not have. |
 | A group of entries, and `include` for a file of entries with patches over it, which it also writes back | The built-in `group` plugin, with `include` and `entries`. Firebox never writes a deployment file back. |
-| Reading a service is itself a waterfall, so a plugin can put itself around any service at each read | The event `Providing` is around the handing over of a service, once, when the plugin is mounted. |
+| Interception metadata is consulted each time a service is used, so it changes without a reload | The `ctx.intercept` settings are read once, when the consumer is mounted. This is not yet as in Cordis. The event `Providing`, which is around the handing over of a service, is firebox's own. |
 | `ctx.intercept(name, config)`: settings for a service within a scope | `ctx.intercept(Service, settings)`. A factory receives the settings. |
 | Events about the framework itself: a listener registered, an event fired, a plugin's state | `PluginChanged`, `PluginRemoved` and `PluginFailed` for a plugin's state. Listeners are listed in the startup log, and no event is fired for them. |
 
