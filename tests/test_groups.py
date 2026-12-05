@@ -13,7 +13,7 @@ import pytest
 import yaml
 from kernel_plugins import EVENTS, Bell, Desk, Store
 
-from firebox import Around, BadEntry, Clash, Context, Entry, Events, Group, GroupOf, Kernel, Next, NotDeclared, NotProvided, Plugin, Told, Unmet, plugins
+from firebox import Around, BadEntry, Clash, Context, Entry, Events, Group, GroupOf, Kernel, Next, NotDeclared, NotProvided, Plugin, State, Told, Unmet, plugins
 from firebox.__main__ import main
 
 TRACE: list[str] = []
@@ -100,9 +100,11 @@ async def test_kernel_17_a_plugin_mounts_a_group_under_itself_and_its_plugins_st
     async with kernel:
         await asyncio.sleep(0)
         # The plugins of the group are mounted in the order of what they need, with the owner; each is named with its group.
-        assert TRACE[:5] == ["store mounted", "acme/desk mounted on store", "acme/works mounted", "tenants mounted", "desk mounted on store"]
+        # A plugin is mounted when its services are there: the owner and the desk of the top side by side, once the store is mounted,
+        # and the plugins of the group inside the owner's mount.  The owner is mounted when its group is.
+        assert TRACE[:6] == ["store mounted", "desk mounted on store", "acme/desk mounted on store", "works mounted", "acme/works mounted", "tenants mounted"]
         # Everybody is told when everybody is mounted, in the order of mounting, and then the tasks begin.
-        assert TRACE[5:] == ["works mounted", "acme/works told", "works told", "works runs", "acme/works runs"]
+        assert TRACE[6:] == ["works told", "acme/works told", "works runs", "acme/works runs"]
         group = owner.groups["acme"]
         assert kernel.groups() == [group] and (group.name, group.above, group.started) == ("acme", kernel, True)
         # A need is met in the group, or else above: the group's desk is its own, on the store of the top.
@@ -145,29 +147,42 @@ async def test_kernel_18_what_a_group_provides_is_its_own(caplog: pytest.LogCapt
             # Two groups side by side each provide a store and a desk, with no clash, and each plugin is given its own group's.
             assert (acme.get(Store).path, globex.get(Store).path, kernel.get(Store).path) == ("acme/store", "globex/store", "store")
             assert acme.get(Desk).store is acme.get(Store) and globex.get(Desk).store is globex.get(Store) and kernel.get(Desk).store is kernel.get(Store)
-            # The top was mounted after: nothing above was there to be put aside, so nothing is said.
-            assert caplog.records == []
+            # Each group has its own store and desk in place of the ones above, whichever was mounted first, and that is said.
+            assert sorted(record.getMessage() for record in caplog.records) == [
+                "'acme/desk' provides Desk for its group, in place of the one above",
+                "'acme/store' provides Store for its group, in place of the one above",
+                "'globex/desk' provides Desk for its group, in place of the one above",
+                "'globex/store' provides Store for its group, in place of the one above",
+            ]
     # A group that provides what is provided above has its own in place of that one, and that is said.
     caplog.clear()
     shadowing = Owner({"acme": {"store": HasStore(), "desk": HasDesk()}}, needs=(Store,))
     with caplog.at_level(logging.INFO, logger="firebox.kernel"):
         async with Kernel({"store": HasStore(), "tenants": shadowing, "desk": HasDesk()}) as kernel:
             assert shadowing.groups["acme"].get(Desk).store.path == "acme/store" and kernel.get(Desk).store.path == "store"
-    assert [record.getMessage() for record in caplog.records] == ["'acme/store' provides Store for its group, in place of the one above"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "'acme/store' provides Store for its group, in place of the one above",
+        "'acme/desk' provides Desk for its group, in place of the one above",
+    ]
 
-    # Two plugins of one group that provide one service clash, as at the top.
-    with pytest.raises(Clash, match="'acme/a' and 'acme/b' both provide Store"):
-        await Kernel({"tenants": Owner({"acme": {"a": HasStore(), "b": HasStore()}})}).start()
-    # A need that neither the group nor a group above provides: nothing starts, and what was mounted is unmounted.
+    # Two plugins of one group that provide one service clash, as at the top.  The group is built in its owner's mount,
+    # so the mount raises, and the owner is failed with the clash.
+    async with Kernel({"tenants": Owner({"acme": {"a": HasStore(), "b": HasStore()}})}) as clashing:
+        error = clashing.states()["tenants"].error
+        assert isinstance(error, Clash) and str(error) == "'acme/a' and 'acme/b' both provide Store" and clashing.groups() == []
+    # A need that neither the group nor a group above provides: the plugin of the group waits, and the rest is mounted.
     TRACE.clear()
 
     class NeedsBell(Plugin):
         needs = (Bell,)
 
     failing = Kernel({"store": HasStore(), "tenants": Owner({"acme": {"x": NeedsBell()}}, needs=(Store,))})
-    with pytest.raises(Unmet, match="'acme/x' needs Bell, and no plugin of its group or of a group above provides it"):
-        await failing.start()
-    assert TRACE == ["store mounted", "store unmounted"] and failing.groups() == []
+    async with failing:
+        (group,) = failing.groups()
+        assert {id: status.state for id, status in group.states().items()} == {"x": State.inactive} and group.states()["x"].waits == (Bell,)
+        assert all(status.state is State.active for status in failing.states().values())
+    with pytest.raises(Unmet, match="'acme/bell' needs Bell, and no plugin of its group or of a group above provides it"):
+        Group({"bell": NeedsBell()}, above=failing, name="acme").order()
     # A plugin of a group waits for a service that a plugin above provides later, and is mounted once the service is there (KERNEL-22).
     TRACE.clear()
     waiting = Owner({"acme": {"desk": HasDesk()}})
@@ -180,8 +195,10 @@ async def test_kernel_18_what_a_group_provides_is_its_own(caplog: pytest.LogCapt
         async def mount(self, ctx: Context) -> None:
             ctx.get(Store)
 
-    with pytest.raises(NotDeclared, match="'acme/takes' asks for Store and does not say that it needs it"):
-        await Kernel({"store": HasStore(), "tenants": Owner({"acme": {"takes": Takes()}}, needs=(Store,))}).start()
+    taking = Owner({"acme": {"takes": Takes()}}, needs=(Store,))
+    async with Kernel({"store": HasStore(), "tenants": taking}):
+        error = taking.groups["acme"].states()["takes"].error
+        assert isinstance(error, NotDeclared) and "'acme/takes' asks for Store and does not say that it needs it" in str(error)
 
 
 async def test_kernel_19_a_group_is_mounted_and_stopped_while_the_kernel_runs() -> None:
@@ -208,7 +225,7 @@ async def test_kernel_19_a_group_is_mounted_and_stopped_while_the_kernel_runs() 
         assert kernel.groups() == [] and not late.started and kernel.started and "works ends" not in TRACE
         await late.stop()
 
-        # A group whose mount fails is undone, and is no group of the kernel; the kernel runs on.
+        # A plugin of a group whose mount fails is failed, as at the top; the rest of the group is mounted, and the kernel runs on.
         class Breaks(Plugin):
             needs = (Desk,)
 
@@ -216,9 +233,11 @@ async def test_kernel_19_a_group_is_mounted_and_stopped_while_the_kernel_runs() 
                 raise OSError("no")
 
         TRACE.clear()
-        with pytest.raises(OSError, match="no"):
-            await owner.ctx.group({"desk": HasDesk(), "breaks": Breaks()}, name="bad")
-        assert TRACE == ["bad/desk mounted on store", "bad/desk unmounted"] and kernel.groups() == [] and kernel.started
+        bad = await owner.ctx.group({"desk": HasDesk(), "breaks": Breaks()}, name="bad")
+        # The group is mounted with the plugin that could be: the other is failed, with its error.
+        assert TRACE == ["bad/desk mounted on store"] and kernel.groups() == [bad] and kernel.started
+        assert bad.states()["desk"].state is State.active and isinstance(bad.states()["breaks"].error, OSError)
+        await bad.stop()
         TRACE.clear()
     assert TRACE[0] == "works ends"
 

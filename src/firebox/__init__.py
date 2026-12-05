@@ -50,11 +50,11 @@ two commands.
 from firebox.config import GROUP, BadEntry, Entry, beside, laid_over, load, member, patched, plugins, read, resolve
 from firebox.events import Around, Asked, Events, Next, Off, Told, answered
 from firebox.group import GroupConfig, GroupOf
-from firebox.kernel import GRACE, Applied, Clash, Cycle, Group, Kernel, NoSuchPlugin, NothingToRun, NotProvided, PluginChanged, PluginFailed, PluginRemoved, Standing, State, Taken, Unmet
+from firebox.kernel import GRACE, Applied, Clash, Cycle, Group, Kernel, NoSuchPlugin, NotActive, NothingToRun, NotProvided, PluginChanged, PluginFailed, PluginRemoved, Status, State, Taken, Unmet
 from firebox.plugin import Consumer, Context, NotDeclared, Plugin, PluginConfig, Providing, Provision, WrongService
 from firebox.supervisor import RestartWanted, Supervisor, SupervisorConfig
 
 __all__ = [
-    "Applied", "Around", "Asked", "BadEntry", "Clash", "Consumer", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Kernel", "Next", "NoSuchPlugin", "NotDeclared", "NotProvided", "NothingToRun", "Off", "Plugin", "PluginChanged", "PluginConfig", "PluginFailed", "PluginRemoved", "Providing", "Provision", "RestartWanted", "Standing", "State", "Supervisor", "SupervisorConfig", "Taken", "Told", "Unmet", "WrongService",
+    "Applied", "Around", "Asked", "BadEntry", "Clash", "Consumer", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Kernel", "Next", "NoSuchPlugin", "NotActive", "NotDeclared", "NotProvided", "NothingToRun", "Off", "Plugin", "PluginChanged", "PluginConfig", "PluginFailed", "PluginRemoved", "Providing", "Provision", "RestartWanted", "Status", "State", "Supervisor", "SupervisorConfig", "Taken", "Told", "Unmet", "WrongService",
     "answered", "beside", "laid_over", "load", "member", "patched", "plugins", "read", "resolve",
 ]

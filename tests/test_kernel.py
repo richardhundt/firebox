@@ -9,7 +9,7 @@ import time
 import pytest
 from kernel_plugins import Bell, Desk, Fails, Needs, NeedsDesk, Provides, Recorded, Store
 
-from firebox import GRACE, Clash, Context, Cycle, Kernel, NotDeclared, NothingToRun, NotProvided, Plugin, Unmet
+from firebox import GRACE, Clash, Context, Cycle, Kernel, NotActive, NotDeclared, NothingToRun, NotProvided, Plugin, State, Status, Unmet
 
 
 async def test_kernel_1_plugins_are_mounted_in_the_order_of_what_they_need_and_unmounted_in_the_reverse() -> None:
@@ -28,7 +28,7 @@ async def test_kernel_1_plugins_are_mounted_in_the_order_of_what_they_need_and_u
     assert Kernel({"b": Recorded([]), "a": Recorded([]), "c": Recorded([])}).order() == ["b", "a", "c"]
 
 
-async def test_kernel_2_what_cannot_be_put_in_order_is_refused_before_anything_is_mounted() -> None:
+async def test_kernel_2_two_providers_of_one_service_are_refused_and_a_plugin_that_cannot_be_mounted_waits() -> None:
     events: list[str] = []
 
     class NeedsBell(Recorded):
@@ -42,14 +42,31 @@ async def test_kernel_2_what_cannot_be_put_in_order_is_refused_before_anything_i
         needs = (Desk,)
         provides = (Bell,)
 
+    unmet = {"store": Provides(events), "bell": NeedsBell(events)}
+    clash = {"one": Provides(events), "two": Provides(events)}
+    circle = {"store": Provides(events), "desk": DeskNeedsFront(events), "front": FrontNeedsDesk(events)}
+    # ``check`` reads the declarations and mounts nothing: it raises for each of the three.  ``plan`` and a strict run use it.
     for plugins, kind, said in (
-        ({"store": Provides(events), "bell": NeedsBell(events)}, Unmet, "'bell' needs Bell, and no plugin provides it"),
-        ({"one": Provides(events), "two": Provides(events)}, Clash, "'one' and 'two' both provide Store"),
-        ({"store": Provides(events), "desk": DeskNeedsFront(events), "front": FrontNeedsDesk(events)}, Cycle, "need each other in a circle: desk, front"),
+        (unmet, Unmet, "'bell' needs Bell, and no plugin provides it"),
+        (clash, Clash, "'one' and 'two' both provide Store"),
+        (circle, Cycle, "need each other in a circle: desk, front"),
     ):
         with pytest.raises(kind, match=said):
-            await Kernel(plugins).start()
+            Kernel(plugins).check()
     assert events == []
+    # A start refuses two providers of one service, before it mounts anything: a service has one possible provider.
+    with pytest.raises(Clash, match="'one' and 'two' both provide Store"):
+        await Kernel(clash).start()
+    assert events == []
+    # A plugin whose need nobody provides does not stop the start: it is inactive, and waits.
+    async with Kernel(unmet) as kernel:
+        assert kernel.states() == {"store": Status(State.active), "bell": Status(State.inactive, (Bell,))}
+    # Plugins that need each other in a circle stay inactive, and the others are mounted.
+    async with Kernel(circle) as kernel:
+        assert {id: status.state for id, status in kernel.states().items()} == {"store": State.active, "desk": State.inactive, "front": State.inactive}
+    # A strict run ends for a plugin that is not active, and says which and why.
+    with pytest.raises(NotActive, match="not every plugin is active: 'bell' waits for Bell"):
+        await Kernel(unmet).run(strict=True)
 
 
 async def test_kernel_3_a_plugin_gets_and_provides_what_it_says_and_nothing_else() -> None:
@@ -75,16 +92,17 @@ async def test_kernel_3_a_plugin_gets_and_provides_what_it_says_and_nothing_else
     for plugin, kind, said in (
         (Sneaks(events), NotDeclared, "'it' asks for Store and does not say that it needs it"),
         (Oversteps(events), NotDeclared, "'it' provides Desk and does not say that it provides it"),
-        (Forgets(events), NotProvided, "'it' says that it provides Desk, and did not"),
         (Unwritten(), NotImplementedError, "Unwritten has no mount"),
     ):
-        kernel = Kernel({"store": Provides(events), "it": plugin})
-        with pytest.raises(kind, match=said):
-            await kernel.start()
-        # What was mounted before it is unmounted again.
+        # The plugin's mount raises: the plugin is failed with that error, and the other plugin is mounted.
+        async with Kernel({"store": Provides(events), "it": plugin}) as kernel:
+            status = kernel.states()["it"]
+            assert status.state is State.failed and isinstance(status.error, kind) and said in str(status.error)
+            assert kernel.states()["store"] == Status(State.active) and kernel.get(Store).path == "memory"
         assert events[-1] == "store closed"
-        with pytest.raises(NotProvided):
-            kernel.get(Store)
+    # A plugin that says it provides a service and does not is mounted.  A plugin that needs the service waits.
+    async with Kernel({"store": Provides(events), "it": Forgets(events), "front": NeedsDesk(events)}) as kernel:
+        assert kernel.states() == {"store": Status(State.active), "it": Status(State.active), "front": Status(State.inactive, (Desk,))}
 
 
 async def test_kernel_4_what_a_plugin_did_through_its_context_is_undone_last_first() -> None:
@@ -96,14 +114,27 @@ async def test_kernel_4_what_a_plugin_did_through_its_context_is_undone_last_fir
     assert events == ["async undo", "plain undo", "disconnected", "store closed"]
 
 
-async def test_kernel_5_a_mount_that_fails_is_undone_with_the_ones_before_it_and_the_error_is_raised() -> None:
+async def test_kernel_5_a_mount_that_fails_is_undone_and_the_other_plugins_are_mounted() -> None:
     events: list[str] = []
-    kernel = Kernel({"store": Provides(events), "desk": Needs(events), "broken": Fails(events), "never": Recorded(events)})
-    with pytest.raises(RuntimeError, match="this plugin cannot mount"):
-        await kernel.start()
-    mounted = events.index("desk mounted with memory")
-    assert events[mounted + 1 : mounted + 3] == ["broken undone", "desk unmounted"] and events[-1] == "store closed"
-    assert "never mounted" not in events
+    kernel = Kernel({"store": Provides(events), "desk": Needs(events), "broken": Fails(events), "after": NeedsDesk(events)})
+    async with kernel:
+        # What the failing plugin did is undone, and the error is kept on it.  The start goes on: the plugins before it and after it are mounted.
+        status = kernel.states()["broken"]
+        assert status.state is State.failed and isinstance(status.error, RuntimeError) and str(status.error) == "this plugin cannot mount"
+        assert "broken undone" in events and "desk mounted with memory" in events
+        assert all(kernel.states()[id] == Status(State.active) for id in ("store", "desk", "after"))
+    assert events[-1] == "store closed"
+    # A strict run ends for it, and says what the plugin failed with.
+    with pytest.raises(NotActive, match="'broken' failed: RuntimeError: this plugin cannot mount"):
+        await Kernel({"store": Provides([]), "broken": Fails([])}).run(strict=True)
+    # A strict start does the same for a program that starts a kernel itself: everything is unmounted again,
+    # and the error of the plugin is the cause of what is raised.
+    strict = Kernel({"store": Provides(events), "broken": Fails(events)})
+    with pytest.raises(NotActive) as refused:
+        await strict.start(strict=True)
+    assert isinstance(refused.value.__cause__, RuntimeError) and events[-1] == "store closed"
+    with pytest.raises(NotProvided):
+        strict.get(Store)
 
 
 async def test_kernel_6_a_task_starts_when_every_plugin_is_mounted_and_ends_before_any_plugin_is_unmounted(caplog: pytest.LogCaptureFixture) -> None:
@@ -142,8 +173,9 @@ async def test_kernel_6_a_task_starts_when_every_plugin_is_mounted_and_ends_befo
     # With a stop, the task is asked to end and is waited for; with none, it is cancelled at once.
     assert "served" in events and "watch cancelled" in events and events[-1] == "store closed"
     # Each task has ended before any plugin is unmounted, also a plugin that was mounted after the task's own:
-    # a task never runs on what another plugin has taken away.  The task that started last ends first.
-    assert events.index("watch cancelled") < events.index("served") < events.index("front unmounted") < events.index("desk unmounted")
+    # a task never runs on what another plugin has taken away.  The task that started last ends first: the web's,
+    # because the web was mounted when its store was there, after the plugins that need nothing.
+    assert events.index("served") < events.index("watch cancelled") < events.index("front unmounted") < events.index("desk unmounted")
     # Neither had to be given up on, and nothing waited for the grace.
     assert caplog.records == [] and time.monotonic() - began < 2
 
@@ -309,7 +341,7 @@ async def test_kernel_9_a_plugin_is_told_when_every_plugin_is_mounted_before_any
     # What a plugin did through its context when it was told is undone at unmount, like the rest.
     assert events[-1] == "counts undid what it did when ready"
 
-    # A call that fails is as a mount that fails: no task starts, everything is unmounted, and the error is raised.
+    # A call that fails is as a mount that fails: its plugin is unmounted and failed.  The others are told, and their tasks start.
     failing = [True]
 
     class NotReady(Recorded):
@@ -326,11 +358,15 @@ async def test_kernel_9_a_plugin_is_told_when_every_plugin_is_mounted_before_any
 
     events.clear()
     kernel = Kernel({"counts": Counts(events), "broken": NotReady(events), "after": Adds(events)})
-    with pytest.raises(ValueError, match="two fillers for one role"):
-        await kernel.run()
-    assert "task started" not in events and "after ready" not in events and "broken unmounted" in events
-    with pytest.raises(NotProvided):
-        kernel.get(Counter)
+    async with kernel:
+        await asyncio.sleep(0)
+        status = kernel.states()["broken"]
+        assert status.state is State.failed and isinstance(status.error, ValueError) and str(status.error) == "two fillers for one role"
+        assert "broken unmounted" in events and "after ready" in events and "task started" in events
+        assert kernel.states()["counts"] == Status(State.active) and kernel.states()["after"] == Status(State.active)
+    # A strict run ends for it, and says what the plugin failed with.
+    with pytest.raises(NotActive, match="'broken' failed: ValueError: two fillers for one role"):
+        await kernel.run(strict=True)
     # A call is made once for each start: one that was kept for a start that failed is not made at the next,
     # and neither is one of a start that went well.
     failing[0] = False

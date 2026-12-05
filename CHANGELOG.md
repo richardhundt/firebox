@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- Each plugin now runs its own transitions, as a state machine of its own, after the Cordis paper (Algorithm 5). The kernel has no lock over the whole kernel any more. Plugins that do not depend on each other are mounted side by side, a slow `mount` delays only the plugins that depend on it, and a `mount` can wait for another task that changes the plugins.
+- `State` has five members: `inactive` (was `pending`), `loading`, `active`, `unloading` and `failed`. `PluginChanged` is fired for each.
+- A start no longer refuses a plugin that cannot be mounted. A plugin whose need no plugin provides is `inactive` and waits, a plugin whose `mount` or `ready` callback raises is `failed`, and plugins that need each other in a circle stay `inactive`. The other plugins are mounted. Before, a start raised `Unmet`, `Cycle` or the plugin's error and mounted nothing. A start still raises `Clash` for two providers of one service.
+- `python -m firebox run --strict` and `Kernel.run(strict=True)` end the run with `NotActive` when a plugin is not active after the start. This is the old behaviour as an option. `plan` lists a plugin that would wait and reports why; `plan --strict` exits with status 1 for it.
+- A plugin that declares a service and does not provide it is mounted, and the plugins that need the service wait. Before, the kernel raised `NotProvided` unless the plugin had called `ctx.later`.
+- `add`, `remove`, `replace` and `apply` return when every plugin that was at rest when the call was made is at rest again, and `add` no longer raises `Cycle`. `Kernel.quiet()` waits until no plugin is in transition.
+- A group that provides a service which a group above also declares now always logs that it has its own in place of that one. Before, the line depended on which of the two was mounted first.
+- `Standing`, the class that `Group.states()`, `add` and `replace` return, is now `Status`. There is no alias for the old name.
+
 ## 0.3.0
 
 - A service can be made for each consumer: `ctx.provide(Service, factory=make)`. The factory receives the consuming plugin's name, the settings of its scope and a way to register cleanup. `ctx.intercept(Service, settings)` attaches settings to a service for a group and the groups below. The event `Providing` is around the handing over of a service, so a plugin can wrap a service that it does not own (#9).

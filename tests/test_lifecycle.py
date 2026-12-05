@@ -12,13 +12,13 @@ from typing import Any
 import pytest
 from kernel_plugins import Bell, Desk, Store
 
-from firebox import Clash, Context, Cycle, Group, Kernel, NoSuchPlugin, NothingToRun, Plugin, Standing, State, Taken, Unmet
+from firebox import Clash, Context, Cycle, Group, Kernel, NoSuchPlugin, NothingToRun, Plugin, Status, State, Taken, Unmet
 
 TRACE: list[str] = []
 """What happened to the plugins below, in order, each by its name with its group's."""
 
-ACTIVE = Standing(State.active)
-PENDING = Standing(State.pending)
+ACTIVE = Status(State.active)
+INACTIVE = Status(State.inactive)
 
 
 class HasStore(Plugin):
@@ -180,27 +180,30 @@ async def test_kernel_22_each_plugin_has_a_state_and_a_plugin_waits_for_a_servic
     # The owner does not declare what its group needs, so the kernel mounts it before the store.
     owner = Owner("acme", {"uses": Uses()})
     kernel = Kernel({"tenants": owner, "store": HasStore()})
-    assert kernel.states() == {"tenants": PENDING, "store": PENDING}
+    assert kernel.states() == {"tenants": INACTIVE, "store": INACTIVE}
     async with kernel:
         await settled()
         assert owner.group is not None
         assert kernel.states() == {"tenants": ACTIVE, "store": ACTIVE} and owner.group.states() == {"uses": ACTIVE}
         # The plugin of the group waited for the store.  Its callback and its task then follow the three steps of a start.
         assert TRACE == ["tenants mounted", "store mounted", "acme/uses mounted on store", "acme/uses ready", "acme/uses runs"]
-    assert kernel.states() == {"tenants": PENDING, "store": PENDING}
+    assert kernel.states() == {"tenants": INACTIVE, "store": INACTIVE}
 
 
 async def test_kernel_23_a_plugin_is_added_while_the_group_runs(caplog: pytest.LogCaptureFixture) -> None:
     TRACE.clear()
     kernel = Kernel({"idle": Idle()})
     # A plugin that is added before the start is mounted with the others at the start.
-    assert await kernel.add("early", HasStore("early")) == PENDING
+    assert await kernel.add("early", HasStore("early")) == INACTIVE
     await kernel.remove("early")
-    # A start still rejects a deployment that would leave a plugin pending, before it mounts anything.
+    # A start does not reject a deployment that leaves a plugin inactive: the plugin waits, as it does when it is added later.
     unmet = Kernel({"idle": Idle()})
-    assert await unmet.add("bell", NeedsBell()) == Standing(State.pending, (Bell,))
+    assert await unmet.add("bell", NeedsBell()) == Status(State.inactive, (Bell,))
+    async with unmet:
+        assert unmet.states() == {"idle": ACTIVE, "bell": Status(State.inactive, (Bell,))}
     with pytest.raises(Unmet, match="'bell' needs Bell, and no plugin provides it"):
-        await unmet.start()
+        unmet.check()
+    caplog.clear()
     async with kernel:
         with caplog.at_level(logging.INFO, logger="firebox.kernel"):
             assert await kernel.add("store", HasStore()) == ACTIVE
@@ -220,20 +223,22 @@ async def test_kernel_23_a_plugin_is_added_while_the_group_runs(caplog: pytest.L
         assert (kernel.states(), TRACE) == before
 
         # A plugin can be added before the plugin that provides its service.  It is pending, and the result says what it waits for.
-        assert await kernel.add("clerk", NeedsDesk()) == Standing(State.pending, (Desk,))
+        assert await kernel.add("clerk", NeedsDesk()) == Status(State.inactive, (Desk,))
         assert await kernel.add("counter", HasDesk()) == ACTIVE
         assert kernel.states()["clerk"] == ACTIVE and TRACE[-1] == "clerk mounted"
         await kernel.remove("counter")
         await kernel.remove("clerk")
 
-        # A circle is found from the declarations as well.  The desk waits for a bell, and the next plugin would need the desk to provide one.
+        # The desk waits for a bell, and the next plugin would need the desk to provide one.
         assert await kernel.add("bell", HasBell()) == ACTIVE
         assert await kernel.add("desk", DeskFromBell()) == ACTIVE
         await kernel.remove("bell")
-        assert kernel.states()["desk"] == Standing(State.pending, (Bell,))
+        assert kernel.states()["desk"] == Status(State.inactive, (Bell,))
+        # A circle is not refused: the two plugins wait for each other and stay inactive.  ``check`` reports it.
+        assert await kernel.add("ring", BellFromDesk()) == Status(State.inactive, (Desk,))
+        assert kernel.states()["desk"] == Status(State.inactive, (Bell,))
         with pytest.raises(Cycle, match="these plugins need each other in a circle: desk, ring"):
-            await kernel.add("ring", BellFromDesk())
-        assert "ring" not in kernel.states()
+            kernel.check()
 
 
 async def test_kernel_24_a_plugin_is_removed_after_the_plugins_that_depend_on_it(caplog: pytest.LogCaptureFixture) -> None:
@@ -245,7 +250,7 @@ async def test_kernel_24_a_plugin_is_removed_after_the_plugins_that_depend_on_it
             await kernel.remove("store")
         # The dependent's task ends first.  The dependent is unmounted while the store is still there.  Then the store is unmounted.
         assert TRACE == ["uses ends", "uses unmounted from store", "store unmounted"]
-        assert kernel.states() == {"uses": Standing(State.pending, (Store,)), "idle": ACTIVE}
+        assert kernel.states() == {"uses": Status(State.inactive, (Store,)), "idle": ACTIVE}
         assert said(caplog) == ["'uses' is unmounted, and waits for Store"]
 
         # The dependent is mounted again when a plugin provides the store.
@@ -264,7 +269,7 @@ async def test_kernel_24_a_plugin_is_removed_after_the_plugins_that_depend_on_it
         # A plugin can remove itself from its own task.  The kernel does not wait for that task: it ends when it returns.
         TRACE.clear()
         began = time.monotonic()
-        assert await kernel.add("quits", Quits()) == ACTIVE
+        await kernel.add("quits", Quits())
         await asyncio.sleep(0.01)
         assert TRACE == ["quits unmounted", "quits removed itself"] and "quits" not in kernel.states()
         assert time.monotonic() - began < 1.0 and kernel.left() == []
@@ -302,14 +307,14 @@ async def test_kernel_26_a_mount_that_fails_while_the_kernel_runs_marks_the_plug
     kernel = Kernel({"idle": Idle()})
     async with kernel:
         with caplog.at_level(logging.ERROR, logger="firebox.kernel"):
-            standing = await kernel.add("desk", Breaks())
+            status = await kernel.add("desk", Breaks())
         # The error is kept on the plugin and logged.  What the plugin did is undone, and the rest keeps running.
-        assert standing.state is State.failed and isinstance(standing.error, RuntimeError) and str(standing.error) == "no desk today"
+        assert status.state is State.failed and isinstance(status.error, RuntimeError) and str(status.error) == "no desk today"
         assert TRACE == ["desk undone"] and kernel.states()["idle"] == ACTIVE
         assert said(caplog) == ["'desk' failed to mount, and stays unmounted until it is replaced: RuntimeError: no desk today"]
 
         # A plugin that needs the failed plugin's service waits for it.
-        assert await kernel.add("clerk", NeedsDesk()) == Standing(State.pending, (Desk,))
+        assert await kernel.add("clerk", NeedsDesk()) == Status(State.inactive, (Desk,))
         # The kernel does not mount a failed plugin again by itself, whatever else changes.
         assert await kernel.add("store", HasStore()) == ACTIVE
         assert kernel.states()["desk"].state is State.failed
@@ -319,9 +324,9 @@ async def test_kernel_26_a_mount_that_fails_while_the_kernel_runs_marks_the_plug
         assert await kernel.replace("desk", HasDesk()) == ACTIVE
         assert kernel.states()["clerk"] == ACTIVE and TRACE == ["clerk mounted"]
 
-    # At a start, a mount that raises still stops the start (KERNEL-5).
-    with pytest.raises(RuntimeError, match="no desk today"):
-        await Kernel({"desk": Breaks()}).start()
+    # At a start it is the same: the plugin is failed, and the start goes on (KERNEL-5).
+    async with Kernel({"desk": Breaks(), "idle": Idle()}) as started:
+        assert started.states()["desk"].state is State.failed and started.states()["idle"] == ACTIVE
 
 
 async def test_kernel_27_a_plugin_is_mounted_again_when_another_plugin_comes_to_provide_its_service(caplog: pytest.LogCaptureFixture) -> None:
@@ -362,7 +367,7 @@ async def test_kernel_28_run_does_not_stop_for_a_task_that_the_kernel_ended() ->
         await kernel.run()
     assert TRACE.index("uses ends") < TRACE.index("manager removed the store") < TRACE.index("manager ends")
     # The store is gone for good, so the plugin that needs it still waits.
-    assert kernel.states() == {"uses": Standing(State.pending, (Store,)), "manager": PENDING}
+    assert kernel.states() == {"uses": Status(State.inactive, (Store,)), "manager": INACTIVE}
 
     # When the kernel has ended every task that there was, and no plugin has started another, there is nothing left to run.
     kernel = Kernel({"store": HasStore(), "uses": Uses()})

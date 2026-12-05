@@ -167,8 +167,10 @@ async def test_kernel_29_a_provided_object_must_be_an_instance_of_the_service() 
         async def mount(self, ctx: Context) -> None:
             ctx.provide(Reader, object())
 
-    with pytest.raises(WrongService, match="'reader' gives an object of type object as Reader, which it is not"):
-        await Kernel({"reader": Wrong()}).start()
+    # The mount of the plugin raises ``WrongService``, so the plugin is failed with it.
+    async with Kernel({"reader": Wrong()}) as kernel:
+        error = kernel.states()["reader"].error
+        assert isinstance(error, WrongService) and "'reader' gives an object of type object as Reader, which it is not" in str(error)
 
     # A protocol that ``isinstance`` cannot check is left to the type checker: the kernel accepts the object.
     class Loose(Plugin):
@@ -187,8 +189,9 @@ async def test_kernel_29_a_provided_object_must_be_an_instance_of_the_service() 
         async def mount(self, ctx: Context) -> None:
             cast(Any, ctx).provide(Reader)
 
-    with pytest.raises(TypeError, match="'neither' must provide Reader as an object or as a factory, and not both"):
-        await Kernel({"neither": Neither()}).start()
+    async with Kernel({"neither": Neither()}) as kernel:
+        error = kernel.states()["neither"].error
+        assert isinstance(error, TypeError) and "'neither' must provide Reader as an object or as a factory, and not both" in str(error)
 
 
 async def test_kernel_30_a_factory_makes_a_service_for_each_plugin_that_needs_it() -> None:
@@ -235,9 +238,9 @@ async def test_kernel_30_a_factory_makes_a_service_for_each_plugin_that_needs_it
                 ctx.provide(Reader, factory=lambda consumer: cast(Reader, object()))
 
         await kernel.replace("reader", MakesWrong())
-        standing = kernel.states()["b"]
-        assert standing.state is State.failed and isinstance(standing.error, WrongService)
-        assert "for 'b' gives an object of type object as Reader, which it is not" in str(standing.error)
+        status = kernel.states()["b"]
+        assert status.state is State.failed and isinstance(status.error, WrongService)
+        assert "for 'b' gives an object of type object as Reader, which it is not" in str(status.error)
 
 
 async def test_kernel_31_settings_are_attached_to_a_service_for_a_group_and_the_groups_below() -> None:
@@ -291,5 +294,5 @@ async def test_kernel_32_a_listener_is_around_the_handing_over_of_a_service() ->
                 ctx.on(Providing, lambda providing, next: object())
 
         await kernel.add("breaks", Breaks())
-        standing = await kernel.add("late", Reads())
-        assert standing.state is State.failed and isinstance(standing.error, WrongService)
+        status = await kernel.add("late", Reads())
+        assert status.state is State.failed and isinstance(status.error, WrongService)

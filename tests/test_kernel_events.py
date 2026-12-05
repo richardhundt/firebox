@@ -279,8 +279,9 @@ async def test_kernel_15_a_mount_that_fails_leaves_no_listener() -> None:
             raise OSError("no")
 
     kernel = Kernel({"a": Listens(), "b": Fails()})
-    with pytest.raises(OSError):
-        await kernel.start()
+    async with kernel:
+        # The plugin whose mount raised is failed, and what it did is undone: its listener is gone.  The other plugin's stays.
+        assert isinstance(kernel.states()["b"].error, OSError) and len(kernel.events.listeners(Parked)) == 1
     assert kernel.events.listeners(Parked) == []
 
 

@@ -1,46 +1,46 @@
-"""The kernel: it mounts plugins in the order of what they need, and
-unmounts them in the reverse.
+"""The kernel: it mounts each plugin when the services that it needs are
+provided, and unmounts it when one of them goes.
 
     async with Kernel({"store": Store(...), "app": WebApp()}) as kernel:
         app = kernel.get(App)
 
     await Kernel(plugins).run()        # until a task of a plugin ends
 
-It mounts when it starts and unmounts when it stops.  While it runs, a
-group can be given a plugin, lose one, or have one replaced (``Group.add``,
-``Group.remove``, ``Group.replace``).
+Each plugin of a group is run as a **fiber**, a state machine of its own,
+after Cordis (arXiv 2608.25512, sections 4.2 and 5.1.3; none of Cordis's
+code is used):
 
-Each plugin of a group has a state.  It is ``pending`` until every service
-that it needs is provided, ``active`` while it is mounted, and ``failed``
-when its ``mount`` raised after the start.  The kernel mounts a pending
-plugin when its services arrive, and unmounts an active plugin, after the
-plugins that depend on it, when one of its services goes away.  The model
-is the reactive coeffects of Cordis (arXiv 2608.25512, sections 3.2 and
-4.2); none of Cordis's code is used.
+    inactive  -> loading   every service that it needs has an active provider
+    loading   -> active    its ``mount`` returned, and its services are still the same
+    loading   -> unloading its services changed while it was mounted
+    active    -> unloading a service that it needs has no provider, or another one
+    unloading -> inactive  no other plugin reads its services any more, and its inverses have run
+    loading   -> failed    its ``mount`` raised; it is not tried again until it is replaced
+
+A fiber runs its own transitions, as a task.  The kernel has no lock: two
+plugins that do not depend on each other are mounted and unmounted side by
+side, and a change that is asked for while another is under way does not
+wait for it.  A transition that has begun runs to its end, and the fiber
+then compares its services again.
+
+A plugin reads the services that it was mounted against until its last
+inverse has run.  A provider that leaves stops providing first, and is
+unmounted after the plugins that read its services.
 
 A plugin can mount a **group** of plugins under itself (``Context.group``).
 A plugin of a group is given a service of its own group, or else of the
-nearest group above.  So what a group provides is its own: two groups side
-by side each have theirs, and a group that provides what is also provided
-above has its own in place of that one.  The kernel is the group at the
-top.  A group that is mounted while the kernel starts is part of the
-start; one that is mounted later starts at once, and is stopped without
-anything else being touched.
+nearest group above.  The kernel is the group at the top.
 
-Starting has three steps, and stopping is their reverse:
+At a start the kernel inserts every plugin and waits until nothing is in
+transition.  It then calls the ``Context.ready`` callbacks and starts the
+tasks.  A plugin that cannot be mounted does not stop the start: it stays
+``inactive`` or ``failed``, and the log says why.
 
-1. each plugin is mounted;
-2. each plugin is told that every plugin is mounted (``Context.ready``);
-3. the tasks start.
-
-When it stops, the tasks end first, the last one first, and only then is
-any plugin unmounted: a task never runs on what another plugin has taken
-away already.
-
-Stopping does not wait for ever.  A task that is asked to end has
-``grace`` seconds to do so, and is then cancelled; one that does not end
-when it is cancelled is left after the same time, and the rest is
-unmounted all the same.
+When the kernel stops, the tasks end first, the last one first, and only
+then is any plugin unmounted.  Stopping does not wait for ever.  A task
+that is asked to end has ``grace`` seconds to do so, and is then cancelled;
+one that does not end when it is cancelled is left after the same time, and
+the rest is unmounted all the same.
 """
 
 from __future__ import annotations
@@ -87,6 +87,10 @@ class NothingToRun(RuntimeError):
     """No plugin has a task, so there is nothing to wait for."""
 
 
+class NotActive(RuntimeError):
+    """A strict run found plugins that are not active after the start."""
+
+
 class Taken(ValueError):
     """A plugin was added under an id that the group already has."""
 
@@ -96,24 +100,31 @@ class NoSuchPlugin(LookupError):
 
 
 class State(StrEnum):
-    """Where a plugin of a group stands."""
+    """Where a plugin of a group is in its lifecycle."""
 
-    pending = "pending"
-    """Not mounted, because a service that it needs is not provided."""
+    inactive = "inactive"
+    """Not mounted: a service that it needs has no active provider, or it
+    is being taken out."""
+    loading = "loading"
+    """Its ``mount`` is running."""
     active = "active"
-    """Mounted."""
+    """Mounted, and what it provides is available."""
+    unloading = "unloading"
+    """It has stopped providing.  It waits for the plugins that read its
+    services, and then its inverses run."""
     failed = "failed"
-    """Its ``mount`` raised after the start.  The kernel does not mount it
-    again until it is replaced."""
+    """Its ``mount`` or a ``ready`` callback raised, or one of its tasks
+    ended with an error.  The kernel does not mount it again until it is
+    replaced."""
 
 
 @dataclass(frozen=True)
-class Standing:
+class Status:
     """The state of one plugin, as ``Group.states`` reports it."""
 
     state: State
     waits: tuple[type, ...] = ()
-    """The services that a pending plugin needs and that no active plugin provides."""
+    """The services that an inactive plugin needs and that no active plugin provides."""
     error: BaseException | None = None
     """The error that a failed plugin raised."""
 
@@ -144,9 +155,10 @@ class PluginFailed(Asked[bool]):
     """A plugin failed while the kernel runs, and the kernel asks who
     takes responsibility for it.
 
-    ``task`` is false when the plugin's ``mount`` raised, and true when
-    one of its tasks ended with an error.  In both cases the plugin is
-    unmounted and ``failed`` when the question is asked.
+    ``task`` is false when the plugin's ``mount`` or one of its ``ready``
+    callbacks raised, and true when one of its tasks ended with an error.
+    In both cases the plugin is unmounted and ``failed`` when the question
+    is asked.
 
     The kernel asks the listeners of the plugin's own group first, and
     then those of each group above, the nearest first.  A listener
@@ -207,39 +219,165 @@ class Applied:
     """Plugins that took other settings in place (``Plugin.reconfigure``)."""
 
 
-class _Slot:
-    """One plugin of a group, with its state.
+class _Fiber:
+    """One plugin of a group, as a state machine of its own.
 
-    ``committed`` maps each service that the plugin needs to the provider
-    that the plugin was mounted against.  The kernel compares it with the
-    providers that there are now: when the two differ, the plugin is
-    unmounted, and mounted again if every service is still provided."""
+    ``target`` is the provider of each service that the plugin needs, as
+    things stand; ``None`` when the plugin ought not to be mounted.
+    ``committed`` is the same for the mount that there is: the plugin reads
+    those providers until its last inverse has run.  The fiber is driven
+    by comparing the two.  ``inertia`` is the transition in flight: once
+    begun, it runs to its end before the fiber looks at its target again."""
 
     def __init__(self, group: Group, id: str, plugin: Plugin[Any]) -> None:
         self.group = group
         self.id = id
         self.plugin = plugin
-        self.state = State.pending
+        self.state = State.inactive
         self.ctx: Context | None = None
+        self.target: dict[type, object] | None = None
         self.committed: dict[type, object] = {}
+        self.inertia: asyncio.Task[None] | None = None
         self.epoch = 0
         """How often the plugin was mounted.  A provider is identified by
-        its slot and its epoch, so that a plugin that was mounted again is
-        a new provider."""
+        its fiber and its epoch, so that a plugin that was mounted again
+        is a new provider."""
         self.seq = 0
-        """The position of this mount among all mounts of the kernel.
-        Plugins are unmounted in the reverse of this order."""
+        """The position of this mount among all mounts of the kernel."""
         self.retired = False
-        """Whether the plugin is being removed."""
-        self.late: set[type] = set()
-        """The services that the plugin said it provides after its ``mount``."""
-        self.failing = False
-        """Whether a task of the plugin ended with an error, so that the plugin is to be unmounted."""
+        """Whether the plugin is being taken out."""
+        self.halted = False
+        """Whether the plugin's group is being stopped and has come to this plugin."""
         self.error: BaseException | None = None
+        """What the plugin failed with.  A fiber with an error is not
+        mounted again: a retry is a revision, which is a new fiber."""
 
     @property
     def name(self) -> str:
         return self.group.path(self.id)
+
+    def wanted(self) -> dict[type, object] | None:
+        """The target as things stand now."""
+        group = self.group
+        if self.retired or self.halted or self.error is not None or not group._live:
+            return None
+        return group._target(self)
+
+    def refresh(self) -> None:
+        """Compute the target again, and begin a transition when the fiber
+        is at rest and the target calls for one."""
+        self.target = self.wanted()
+        if self.inertia is None and self._due():
+            self.inertia = asyncio.create_task(self._drive(), name=f"firebox:{self.name}")
+
+    def _due(self) -> bool:
+        if self.state is State.active:
+            return self.target != self.committed
+        return self.state is State.inactive and self.target is not None
+
+    async def settled(self) -> None:
+        """Wait until no transition of this fiber is in flight."""
+        while self.inertia is not None and self.inertia is not asyncio.current_task():
+            await asyncio.wait({self.inertia})
+
+    async def _drive(self) -> None:
+        try:
+            while self._due():
+                if self.state is State.active:
+                    await self._unload()
+                else:
+                    await self._load()
+        finally:
+            self.inertia = None
+
+    def _become(self, state: State) -> None:
+        self.state = state
+        group = self.group
+        if group._live and not group._closing and not group._top()._stopping:
+            group._tell_of(PluginChanged(group, self.id, self.name, state, self.error if state is State.failed else None))
+
+    async def _load(self) -> None:
+        """Mount the plugin against its target."""
+        group, top = self.group, self.group._top()
+        target = self.target
+        assert target is not None
+        handed: dict[type, object] = {}
+        ctx = Context(group, self.id, self.plugin, handed)
+        self.ctx, self.committed = ctx, dict(target)
+        self.epoch += 1
+        self._become(State.loading)
+        try:
+            for service in target:
+                handed[service] = await group._hand(service, ctx)
+            await self.plugin.mount(ctx)
+        except Exception as error:
+            if isinstance(error, NotProvided) and self.target != self.committed:
+                # A service went while the plugin was being mounted: that is no fault of the plugin.
+                await self._unload()
+                return
+            await self._fail(error, task=False)
+            return
+        if self.target != self.committed:
+            # The services changed while ``mount`` ran.  The mount has landed, and is undone.
+            await self._unload()
+            return
+        top._clock += 1
+        self.seq = top._clock
+        self._become(State.active)
+        if top.started:
+            logger.info("'%s' is mounted", self.name)
+        # What the plugin provides is available from now on.
+        top._refresh()
+        if group.started:
+            # The group runs already: the plugin is told, and its tasks begin, at once.
+            for call in group._ready_of(ctx):
+                try:
+                    done = call()
+                    if inspect.isawaitable(done):
+                        await done
+                except Exception as error:
+                    await self._fail(error, task=False)
+                    return
+            group._begin()
+
+    async def _unload(self) -> None:
+        """Stop providing, wait for the plugins that read a service of
+        this mount, and then undo what the plugin did."""
+        group, top = self.group, self.group._top()
+        self._become(State.unloading)
+        # The plugins that depend on this one compute their targets again, against a provider that has left.
+        top._refresh()
+        me = (self, self.epoch)
+        while True:
+            relying = [fiber for fiber in top._all() if fiber is not self and fiber.ctx is not None and me in fiber.committed.values()]
+            if len(relying) == 0:
+                break
+            for fiber in relying:
+                fiber.refresh()
+            if all(fiber.inertia is None for fiber in relying):
+                logger.error("'%s' is unmounted while %s still read its services", self.name, ", ".join(f"'{fiber.name}'" for fiber in relying))
+                break
+            await asyncio.gather(*(fiber.settled() for fiber in relying))
+        ctx = self.ctx
+        if ctx is not None:
+            await group._end_tasks_of(ctx)
+            try:
+                await ctx.close()
+            finally:
+                self.ctx, self.committed = None, {}
+        self._become(State.failed if self.error is not None else State.inactive)
+        if group._live and not group._closing and not self.retired and self.error is None and top.started:
+            missing = ", ".join(service.__name__ for service in group._missing(self))
+            logger.info("'%s' is unmounted%s", self.name, f", and waits for {missing}" if missing else "")
+
+    async def _fail(self, error: Exception, *, task: bool) -> None:
+        """The plugin failed: undo what it did, keep the error, and ask
+        who takes responsibility."""
+        self.error, self.target = error, None
+        what = "a task of '%s' ended with an error" if task else "'%s' failed to mount, and stays unmounted until it is replaced"
+        logger.error(what + ": %s: %s", self.name, type(error).__name__, error)
+        await self._unload()
+        self.group._top()._chore(self.group._ask(self, error, task=task))
 
 
 class Group:
@@ -247,11 +385,11 @@ class Group:
     entry: at the top, where it is the ``Kernel``, or under a plugin of
     the group *above*, by ``Context.group``.
 
-    The order is found before anything of the group is mounted, from what
-    each plugin says it needs and provides: ``Unmet``, ``Clash`` and
-    ``Cycle`` are raised then.  A need is met by a plugin of the group, or
-    else by one of a group above.  A plugin whose mount fails is undone,
-    the ones before it are unmounted, and the error is raised.
+    A need is met by a plugin of the group, or else by one of a group
+    above.  Two plugins that provide one service are a ``Clash``, which is
+    raised before anything of the group is mounted.  A plugin whose need
+    nobody provides is ``inactive`` and waits; a plugin whose mount fails
+    is ``failed``, and the others are mounted all the same.
     """
 
     def __init__(self, plugins: Mapping[str, Plugin[Any]], *, root: str | Path = ".", grace: float = GRACE, above: Group | None = None, name: str = "") -> None:
@@ -272,14 +410,13 @@ class Group:
         self.started = False
         """Whether the plugins of the group are mounted and told, and
         their tasks begun."""
-        self._slots: dict[str, _Slot] = {id: _Slot(self, id, plugin) for id, plugin in self.plugins.items()}
+        self._fibers: dict[str, _Fiber] = {id: _Fiber(self, id, plugin) for id, plugin in self.plugins.items()}
         self._services: dict[type, object] = {}
         self._providers: dict[type, object] = {}
         self._leaving: set[type] = set()
         """The services of this group that are being withdrawn: no plugin is mounted against them any more."""
         self._settings: dict[type, list[Mapping[str, Any]]] = {}
         """The settings that plugins of this group attached to the use of a service."""
-        self._mounted: list[Context] = []
         self._ready: list[tuple[Context | None, Callable[[], object]]] = []
         self._waiting: list[tuple[Context, Callable[[], Coroutine[Any, Any, None]], Callable[[], object] | None]] = []
         self._tasks: list[tuple[str, asyncio.Task[None], Callable[[], object] | None]] = []
@@ -287,8 +424,13 @@ class Group:
         self._left: list[tuple[str, asyncio.Task[None]]] = []
         self._live = False
         """Whether the group is mounted: from its start until its stop."""
-        self._lock = asyncio.Lock()
-        self._holder: asyncio.Task[Any] | None = None
+        self._closing = False
+        """Whether the group is being stopped: none of its plugins is to be mounted."""
+        self._stopping = False
+        """At the top: whether the kernel is being stopped."""
+        self._asking: set[asyncio.Task[Any]] = set()
+        """At the top: the tasks that asked for a change and wait for it.
+        Such a task is not ended with its plugin: it ends when it returns."""
         self._clock = 0
         self._ended: set[asyncio.Task[None]] = set()
         """The tasks that the kernel itself ended.  ``Kernel.run`` does not stop for them."""
@@ -317,11 +459,13 @@ class Group:
         above."""
         return self._order(self.plugins)
 
-    def _order(self, plugins: Mapping[str, Plugin[Any]], *, unmet: bool = True) -> list[str]:
+    def _order(self, plugins: Mapping[str, Plugin[Any]], *, unmet: bool = True, circles: bool = True) -> list[str]:
         """The mount order of *plugins* as the plugins of this group.  It
         reads declarations only, so it also checks a set of plugins that
         the group does not have yet.  With *unmet* false, a need that no
-        plugin declares is not an error."""
+        plugin declares is not an error.  With *circles* false, plugins
+        that need each other in a circle are no error either: they come
+        last, as they are listed."""
         providers: dict[type, str] = {}
         for id, plugin in plugins.items():
             for service in plugin.provides:
@@ -340,6 +484,8 @@ class Group:
         while len(order) < len(after):
             ready = [id for id in after if id not in order and after[id] <= set(order)]
             if len(ready) == 0:
+                if not circles:
+                    return order + [id for id in after if id not in order]
                 left = [self.path(id) for id in after if id not in order]
                 raise Cycle(f"these plugins need each other in a circle: {', '.join(left)}")
             order.append(ready[0])
@@ -348,18 +494,37 @@ class Group:
     def check(self) -> None:
         """Resolve the mount order of this group and of every group that
         one of its plugins declares, at any depth, and raise the first
-        ``Unmet``, ``Clash`` or ``Cycle``.  Nothing is mounted.  A start
-        calls this first, so that a deployment that cannot work is
-        rejected before any plugin is mounted.
+        ``Unmet``, ``Clash`` or ``Cycle``.  Nothing is mounted.  ``plan``
+        and a strict run use this: a start does not, because a plugin
+        that cannot be mounted now may be mountable later.
 
         A group that a plugin builds in its ``mount`` is not declared,
-        and is checked when it is mounted."""
+        and is not checked."""
         self.order()
         for id, plugin in self.plugins.items():
             declared = plugin.declared_group(self.root)
             if declared is not None:
                 inner, root = declared
                 Group(inner, root=root, grace=self.grace, above=self, name=self.path(id)).check()
+
+    def _clashes(self, plugins: Mapping[str, Plugin[Any]]) -> None:
+        """Raise ``Clash`` when two of *plugins* say that they provide one
+        service.  A service has one possible provider in a group."""
+        providers: dict[type, str] = {}
+        for id, plugin in plugins.items():
+            for service in plugin.provides:
+                if service in providers:
+                    raise Clash(f"'{self.path(providers[service])}' and '{self.path(id)}' both provide {service.__name__}")
+                providers[service] = id
+
+    def _clashes_below(self) -> None:
+        """``_clashes`` for this group and for every group that one of its plugins declares."""
+        self._clashes(self.plugins)
+        for id, plugin in self.plugins.items():
+            declared = plugin.declared_group(self.root)
+            if declared is not None:
+                inner, root = declared
+                Group(inner, root=root, grace=self.grace, above=self, name=self.path(id))._clashes_below()
 
     def provides(self, service: type) -> bool:
         """Whether a plugin of this group or of a group above says that it
@@ -368,63 +533,126 @@ class Group:
 
     # -- starting and stopping ---------------------------------------------------------
 
-    async def start(self) -> None:
-        """Mount each plugin, tell each that every plugin is mounted, and
-        then start the tasks that they spawned; with them, the plugins of
-        each group that one of them mounts."""
-        async with self._exclusive():
-            if self.above is None:
-                self._ended.clear()
-                self.check()
-            try:
-                await self._mount()
-                # A plugin of a group may have waited for a service that was mounted after its group.
-                await self._settle(starting=True)
-                await self._tell()
-            except BaseException:
-                await self.stop()
-                raise
-            self._begin()
+    async def start(self, *, strict: bool = False) -> None:
+        """Insert every plugin and wait until nothing is in transition;
+        then tell each mounted plugin that it is ready, and start the
+        tasks that they spawned; with them, the plugins of each group
+        that one of them mounts.
 
-    @asynccontextmanager
-    async def _exclusive(self) -> AsyncIterator[None]:
-        """Hold the kernel's lock, so that one change to the mounted
-        plugins runs at a time.  A call that is made from inside such a
-        change is part of it and does not wait: a plugin that mounts a
-        group in its ``mount`` is the usual case."""
-        top = self._top()
-        me = asyncio.current_task()
-        if me is not None and top._holder is me:
-            yield
-            return
-        async with top._lock:
-            top._holder = me
-            try:
-                yield
-            finally:
-                top._holder = None
+        A plugin that cannot be mounted does not stop the start.  It is
+        ``inactive`` when a service that it needs has no provider, and
+        ``failed`` when its ``mount`` raised.  The log names each.
 
-    async def _mount(self) -> None:
-        """Mount the plugins of the group in dependency order, at its
-        start.  A ``mount`` that raises here stops the start.  A plugin
-        stays pending when it needs a service from a group above whose
-        provider is not active."""
-        order = self.order()
+        With *strict*, such a plugin is an error: no task starts,
+        everything is unmounted again, and ``NotActive`` is raised, which
+        names each plugin that is not active and why.  Its cause is the
+        error of the first plugin that failed."""
+        if self.above is None:
+            self._ended.clear()
+            self._clashes_below()
         self._live = True
-        for id in order:
-            slot = self._slots[id]
-            if slot.state is not State.pending:
+        try:
+            self._top()._refresh()
+            await self.quiet()
+            await self._tell()
+            await self.quiet()
+            if strict:
+                # Before any task starts: a strict start that fails has run nothing.
+                self._strict()
+        except BaseException:
+            await self.stop()
+            raise
+        self._begin()
+        for fiber in self._all():
+            if fiber.state is State.inactive and fiber.group._live:
+                missing = ", ".join(service.__name__ for service in fiber.group._missing(fiber))
+                logger.warning("'%s' is not mounted: it waits for %s", fiber.name, missing or "nothing that the kernel knows of")
+
+    def _strict(self) -> None:
+        """Raise ``NotActive`` when a plugin of the kernel is not active."""
+        wrong: list[str] = []
+        for fiber in self._all():
+            if fiber.state is State.active:
                 continue
-            target = self._target(slot)
-            if target is not None:
-                await self._activate(slot, target, starting=True)
+            if fiber.error is not None:
+                wrong.append(f"'{fiber.name}' failed: {type(fiber.error).__name__}: {fiber.error}")
+            else:
+                missing = ", ".join(service.__name__ for service in fiber.group._missing(fiber))
+                wrong.append(f"'{fiber.name}' waits for {missing}" if missing else f"'{fiber.name}' is {fiber.state}")
+        if len(wrong) > 0:
+            first = next((fiber.error for fiber in self._all() if fiber.error is not None), None)
+            raise NotActive("not every plugin is active: " + "; ".join(wrong)) from first
+
+    async def quiet(self) -> None:
+        """Wait until no plugin of the kernel is in transition.  A call
+        from inside a transition does not wait for that one."""
+        top, me = self._top(), asyncio.current_task()
+        while True:
+            running = [fiber.inertia for fiber in top._all() if fiber.inertia is not None and fiber.inertia is not me]
+            if len(running) == 0:
+                return
+            await asyncio.wait(running)
+
+    async def _quiet_below(self) -> None:
+        """``quiet`` for the plugins of this group and of the groups below it."""
+        me = asyncio.current_task()
+        while True:
+            running = [fiber.inertia for fiber in self._all() if fiber.inertia is not None and fiber.inertia is not me]
+            if len(running) == 0:
+                return
+            await asyncio.wait(running)
+
+    async def _changed(self) -> None:
+        """After a change that somebody asked for: have every fiber compare
+        its target, and wait until every plugin that was at rest is at
+        rest again.  The task that asked is not ended with its plugin
+        meanwhile."""
+        top, me = self._top(), asyncio.current_task()
+        added = me is not None and me not in top._asking
+        if added and me is not None:
+            top._asking.add(me)
+        # A transition that was under way before this change is another change's: this one does not wait for it.
+        before = {fiber.inertia for fiber in top._all() if fiber.inertia is not None}
+        try:
+            top._refresh()
+            while True:
+                running = [fiber.inertia for fiber in top._all() if fiber.inertia is not None and fiber.inertia is not me and fiber.inertia not in before]
+                if len(running) == 0:
+                    break
+                await asyncio.wait(running)
+            # A task that the change started has its first turn before the caller goes on.
+            await asyncio.sleep(0)
+        finally:
+            if added and me is not None:
+                top._asking.discard(me)
+
+    def _refresh(self) -> None:
+        """Have every fiber of this group and of the groups below compare its target."""
+        for fiber in list(self._all()):
+            fiber.refresh()
 
     async def _tell(self) -> None:
+        """Call the ``ready`` callbacks that wait, in the order in which
+        they were registered.  A callback that raises fails its plugin."""
         while len(self._ready) > 0:
-            _, call = self._ready.pop(0)
-            done = call()
-            if inspect.isawaitable(done):
-                await done
+            ctx, call = self._ready.pop(0)
+            try:
+                done = call()
+                if inspect.isawaitable(done):
+                    await done
+            except Exception as error:
+                if ctx is None:
+                    raise
+                fiber = ctx._group._fibers.get(ctx.id)
+                if fiber is None or fiber.ctx is not ctx:
+                    raise
+                await ctx._group._fault(fiber, error, task=False)
+
+    def _ready_of(self, ctx: Context) -> list[Callable[[], object]]:
+        """The ``ready`` callbacks of the plugin of *ctx* that wait, taken out of the list."""
+        mine = [call for owner, call in self._ready if owner is ctx]
+        self._ready = [entry for entry in self._ready if entry[0] is not ctx]
+        return mine
 
     def _begin(self) -> None:
         for ctx, run, stop in self._waiting:
@@ -439,41 +667,59 @@ class Group:
 
     async def below(self, owner: Context, plugins: Mapping[str, Plugin[Any]], name: str, root: Path) -> Group:
         """Mount *plugins* as a group below this one, for the plugin of
-        *owner*.  ``Context.group`` uses this."""
-        async with self._exclusive():
-            group = Group(plugins, root=root, grace=self.grace, above=self, name=self.path(name))
-            self._below.append(group)
-            group.events.join(self.events)
-            # Stopped with the plugin that mounted it, whatever becomes of the mounting below.
-            owner.at_close(group.stop)
-            try:
-                await group._mount()
-                if self.started:
-                    # The group above runs already: this one is told and begins at once.
-                    await group._tell()
-                    group._begin()
-            except BaseException:
-                await group.stop()
-                raise
-            return group
+        *owner*.  ``Context.group`` uses this.  It returns when no plugin
+        of the new group is in transition: a plugin of it that waits for
+        a service is ``inactive`` then."""
+        group = Group(plugins, root=root, grace=self.grace, above=self, name=self.path(name))
+        group._clashes_below()
+        self._below.append(group)
+        group.events.join(self.events)
+        # Stopped with the plugin that mounted it, whatever becomes of the mounting below.
+        owner.at_close(group.stop)
+        group._live = True
+        try:
+            group._refresh()
+            await group._quiet_below()
+            if self.started:
+                # The group above runs already: this one is told and begins at once.
+                await group._tell()
+                await group._quiet_below()
+                group._begin()
+        except BaseException:
+            await group.stop()
+            raise
+        return group
 
     async def stop(self) -> None:
         """End each task, the last one first, and those of the groups
         below before; then unmount each plugin, the last one first.  A
         group that is stopped is below nothing any more."""
-        async with self._exclusive():
-            if self.above is None:
-                for chore in list(self._chores):
-                    if chore is not asyncio.current_task():
-                        chore.cancel()
+        top = self._top()
+        if self.above is None:
+            self._stopping = True
+            for chore in list(self._chores):
+                if chore is not asyncio.current_task():
+                    chore.cancel()
+        try:
             self._ready.clear()
             await self._end_tasks()
-            while len(self._mounted) > 0:
-                await self._mounted.pop().close()
+            self._closing = True
+            # One after another, in the reverse of the order of mounting: a provider after the plugins that read it.
+            for fiber in sorted(self._fibers.values(), key=lambda fiber: fiber.seq, reverse=True):
+                fiber.halted = True
+                fiber.refresh()
+                await fiber.settled()
+            # A plugin that was still being mounted when the stop began is unmounted now.
+            top._refresh()
+            await self._quiet_below()
+        finally:
             self.started = False
             self._live = False
-            for slot in self._slots.values():
-                slot.state, slot.ctx, slot.committed, slot.error = State.pending, None, {}, None
+            self._closing = False
+            if self.above is None:
+                self._stopping = False
+            for fiber in self._fibers.values():
+                fiber.state, fiber.ctx, fiber.committed, fiber.target, fiber.error, fiber.halted = State.inactive, None, {}, None, None, False
             if self.above is not None:
                 if self in self.above._below:
                     self.above._below.remove(self)
@@ -488,70 +734,72 @@ class Group:
 
     # -- one plugin at a time ----------------------------------------------------------
 
-    async def add(self, id: str, plugin: Plugin[Any]) -> Standing:
+    async def add(self, id: str, plugin: Plugin[Any]) -> Status:
         """Add *plugin* to the group under *id*, also while the group runs.
 
         The kernel mounts the plugin if every service that it needs is
         provided.  It then calls the plugin's ``ready`` callbacks, starts
-        its tasks, and mounts the pending plugins that were waiting for
-        its services.  The result is the plugin's state afterwards: a
-        ``mount`` that raises does not raise here, and makes the plugin
-        ``failed``.
+        its tasks, and mounts the plugins that were waiting for its
+        services.  The call returns when the kernel is quiet again, with
+        the plugin's state then: a ``mount`` that raises does not raise
+        here, and makes the plugin ``failed``.
 
-        ``Taken``, ``Clash`` and ``Cycle`` are raised before anything
-        changes.  A plugin whose service no plugin provides is added all
-        the same: it is pending, and the result says what it waits for."""
-        async with self._exclusive():
-            if id in self._slots:
-                raise Taken(f"the group has a plugin '{self.path(id)}' already")
-            self._admit(id, plugin)
-            self.plugins[id] = plugin
-            self._slots[id] = _Slot(self, id, plugin)
-            if self._live:
-                await self._settle()
-                if self._slots[id].state is State.pending:
-                    self._tell_of(PluginChanged(self, id, self.path(id), State.pending))
-                self._nothing_left()
-            return self.states()[id]
+        ``Taken`` and ``Clash`` are raised before anything changes.  A
+        plugin whose service no plugin provides is added all the same: it
+        is inactive, and the result says what it waits for."""
+        if id in self._fibers:
+            raise Taken(f"the group has a plugin '{self.path(id)}' already")
+        self._admit(id, plugin)
+        self.plugins[id] = plugin
+        fiber = self._fibers[id] = _Fiber(self, id, plugin)
+        if self._live:
+            await self._changed()
+            if fiber.state is State.inactive and not fiber.retired:
+                self._tell_of(PluginChanged(self, id, self.path(id), State.inactive))
+            self._nothing_left()
+        return self._status(fiber)
 
     async def remove(self, id: str) -> None:
         """Take the plugin under *id* out of the group.
 
-        The kernel first unmounts the plugins that depend on it, which
-        become pending.  They are mounted again when another plugin
-        provides the services."""
-        async with self._exclusive():
-            slot = self._slot(id)
-            slot.retired = True
-            try:
-                if self._live:
-                    await self._settle()
-            finally:
-                del self._slots[id]
-                del self.plugins[id]
+        The plugins that depend on it are unmounted first, and become
+        inactive.  They are mounted again when another plugin provides
+        the services."""
+        fiber = self._fiber(id)
+        fiber.retired = True
+        try:
             if self._live:
-                self._tell_of(PluginRemoved(self, id, self.path(id)))
-                self._nothing_left()
+                await self._changed()
+                await fiber.settled()
+        finally:
+            if self._fibers.get(id) is fiber:
+                del self._fibers[id]
+                del self.plugins[id]
+        if self._live:
+            # A plugin that read the removed plugin's service may now read the one of a group above.
+            await self._changed()
+            self._tell_of(PluginRemoved(self, id, self.path(id)))
+            self._nothing_left()
 
-    async def replace(self, id: str, plugin: Plugin[Any]) -> Standing:
+    async def replace(self, id: str, plugin: Plugin[Any]) -> Status:
         """Put *plugin* in the place of the plugin under *id*.
 
         The kernel unmounts the old plugin after the plugins that depend
         on it, mounts the new one, and mounts the dependents again.
         Replacing a plugin with itself restarts it, and clears a failure.
         The result is the new plugin's state."""
-        async with self._exclusive():
-            old = self._slot(id)
-            self._admit(id, plugin)
-            old.retired = True
-            if self._live:
-                await self._settle()
-            self.plugins[id] = plugin
-            self._slots[id] = _Slot(self, id, plugin)
-            if self._live:
-                await self._settle()
-                self._nothing_left()
-            return self.states()[id]
+        old = self._fiber(id)
+        self._admit(id, plugin)
+        old.retired = True
+        if self._live:
+            await self._changed()
+            await old.settled()
+        self.plugins[id] = plugin
+        fiber = self._fibers[id] = _Fiber(self, id, plugin)
+        if self._live:
+            await self._changed()
+            self._nothing_left()
+        return self._status(fiber)
 
     async def apply(self, plugins: Mapping[str, Plugin[Any]]) -> Applied:
         """Make *plugins* the plugins of the group, also while it runs,
@@ -569,67 +817,70 @@ class Group:
 
         The kernel unmounts what goes before it mounts what comes, and
         the plugins that depend on a changed plugin follow as for
-        ``add``, ``remove`` and ``replace``.  ``Clash`` and ``Cycle``
-        are raised for the new set before anything changes.  The result
-        says what was done."""
-        async with self._exclusive():
-            same = {id for id, plugin in plugins.items() if id in self.plugins and unchanged(self.plugins[id], plugin, self.root)}
-            final: dict[str, Plugin[Any]] = {id: self.plugins[id] if id in same else plugin for id, plugin in plugins.items()}
-            self._order(final, unmet=False)
-            updated: list[str] = []
-            for id, plugin in plugins.items():
-                held = self._slots.get(id)
-                if held is None or id in same or type(held.plugin) is not type(plugin) or held.plugin.config == plugin.config or held.state is not State.active:
-                    continue
-                if await held.plugin.reconfigure(plugin.config):
-                    held.plugin.config = plugin.config
-                    final[id] = held.plugin
-                    updated.append(id)
-            kept = same | set(updated)
-            removed = [id for id in self.plugins if id not in plugins]
-            replaced = [id for id in plugins if id in self.plugins and id not in kept]
-            added = [id for id in plugins if id not in self.plugins]
-            for id in (*removed, *replaced):
-                self._slots[id].retired = True
-            if self._live:
-                await self._settle()
-            self._slots = {id: self._slots[id] if id in kept else _Slot(self, id, plugin) for id, plugin in final.items()}
-            self.plugins = dict(final)
-            if self._live:
-                await self._settle()
-                for id in removed:
-                    self._tell_of(PluginRemoved(self, id, self.path(id)))
-                for id in (*added, *replaced):
-                    if self._slots[id].state is State.pending:
-                        self._tell_of(PluginChanged(self, id, self.path(id), State.pending))
-                self._nothing_left()
-            return Applied(tuple(added), tuple(removed), tuple(replaced), tuple(updated))
+        ``add``, ``remove`` and ``replace``.  ``Clash`` is raised for
+        the new set before anything changes.  The result says what was
+        done."""
+        same = {id for id, plugin in plugins.items() if id in self.plugins and unchanged(self.plugins[id], plugin, self.root)}
+        final: dict[str, Plugin[Any]] = {id: self.plugins[id] if id in same else plugin for id, plugin in plugins.items()}
+        self._clashes(final)
+        updated: list[str] = []
+        for id, plugin in plugins.items():
+            held = self._fibers.get(id)
+            if held is None or id in same or type(held.plugin) is not type(plugin) or held.plugin.config == plugin.config or held.state is not State.active:
+                continue
+            if await held.plugin.reconfigure(plugin.config):
+                held.plugin.config = plugin.config
+                final[id] = held.plugin
+                updated.append(id)
+        kept = same | set(updated)
+        removed = [id for id in self.plugins if id not in plugins]
+        replaced = [id for id in plugins if id in self.plugins and id not in kept]
+        added = [id for id in plugins if id not in self.plugins]
+        going = [self._fibers[id] for id in (*removed, *replaced)]
+        for fiber in going:
+            fiber.retired = True
+        if self._live:
+            await self._changed()
+            for fiber in going:
+                await fiber.settled()
+        self._fibers = {id: self._fibers[id] if id in kept else _Fiber(self, id, plugin) for id, plugin in final.items()}
+        self.plugins = dict(final)
+        if self._live:
+            await self._changed()
+            for id in removed:
+                self._tell_of(PluginRemoved(self, id, self.path(id)))
+            for id in (*added, *replaced):
+                if self._fibers[id].state is State.inactive:
+                    self._tell_of(PluginChanged(self, id, self.path(id), State.inactive))
+            self._nothing_left()
+        return Applied(tuple(added), tuple(removed), tuple(replaced), tuple(updated))
 
-    def states(self) -> dict[str, Standing]:
+    def states(self) -> dict[str, Status]:
         """The state of each plugin of the group, by id."""
-        return {id: Standing(slot.state, self._missing(slot) if slot.state is State.pending else (), slot.error) for id, slot in self._slots.items()}
+        return {id: self._status(fiber) for id, fiber in self._fibers.items()}
 
-    def _slot(self, id: str) -> _Slot:
-        if id not in self._slots:
+    def _status(self, fiber: _Fiber) -> Status:
+        return Status(fiber.state, self._missing(fiber) if fiber.state is State.inactive else (), fiber.error)
+
+    def _fiber(self, id: str) -> _Fiber:
+        if id not in self._fibers:
             raise NoSuchPlugin(f"the group has no plugin '{self.path(id)}'")
-        return self._slots[id]
+        return self._fibers[id]
 
     def _admit(self, id: str, plugin: Plugin[Any]) -> None:
-        """Check that *plugin* can join the group under *id*, from the
-        declarations alone: ``Clash`` and ``Cycle`` are raised, because no
-        later change to the group can cure them.  A need that no plugin
-        declares is not an error here.  The plugin is pending, as a plugin
-        is whose provider was removed, and it is mounted when a plugin
-        provides the service."""
-        candidate = {**{other: there for other, there in self.plugins.items() if other != id}, id: plugin}
-        self._order(candidate, unmet=False)
+        """Check that *plugin* can join the group under *id*: a service
+        has one possible provider in a group, so a second plugin that
+        says it provides one is a ``Clash``.  A need that no plugin
+        declares, and a circle of needs, are no errors: the plugin is
+        inactive until its services are provided."""
+        self._clashes({**{other: there for other, there in self.plugins.items() if other != id}, id: plugin})
 
-    def _target(self, slot: _Slot) -> dict[type, object] | None:
+    def _target(self, fiber: _Fiber) -> dict[type, object] | None:
         """The provider of each service that the plugin needs, as things
         stand now; ``None`` when one of them is not provided."""
         target: dict[type, object] = {}
-        for service in slot.plugin.needed(self.root):
-            if service in slot.plugin.provides:
+        for service in fiber.plugin.needed(self.root):
+            if service in fiber.plugin.provides:
                 continue
             provider = self._provider(service)
             if provider is None:
@@ -637,122 +888,66 @@ class Group:
             target[service] = provider
         return target
 
+    def _declares(self, service: type) -> bool:
+        """Whether a plugin of this group says that it provides *service*.
+        The service is then this group's own, whether or not that plugin
+        is mounted: a plugin of the group does not read the one above
+        meanwhile."""
+        return any(service in fiber.plugin.provides for fiber in self._fibers.values())
+
     def _provider(self, service: type) -> object | None:
         """What identifies the provider of *service* for this group now:
-        the one of this group, or else of the nearest group above."""
+        the one of this group, or else of the nearest group above.  A
+        plugin provides only while it is active."""
         if service in self._services and service not in self._leaving:
-            return self._providers[service]
+            provider = self._providers[service]
+            if isinstance(provider, tuple):
+                fiber, epoch = cast("tuple[_Fiber, int]", provider)
+                if fiber.state is not State.active or fiber.epoch != epoch:
+                    return None
+            return provider
+        if self._declares(service) or service in self._services:
+            return None
         return None if self.above is None else self.above._provider(service)
 
-    def _missing(self, slot: _Slot) -> tuple[type, ...]:
-        return tuple(service for service in slot.plugin.needed(self.root) if service not in slot.plugin.provides and self._provider(service) is None)
+    def _missing(self, fiber: _Fiber) -> tuple[type, ...]:
+        return tuple(service for service in fiber.plugin.needed(self.root) if service not in fiber.plugin.provides and self._provider(service) is None)
 
-    def _all(self) -> Iterator[_Slot]:
+    def _all(self) -> Iterator[_Fiber]:
         """Every plugin of this group and of the groups below it."""
-        yield from list(self._slots.values())
+        yield from list(self._fibers.values())
         for below in list(self._below):
             yield from below._all()
 
-    async def _settle(self, *, starting: bool = False) -> None:
-        """Bring every plugin of the kernel to the state that the provided
-        services call for, and return when nothing is left to do.
-
-        An active plugin is unmounted when it is being removed, or when a
-        service that it needs has no provider or another provider than the
-        one it was mounted against.  A pending plugin is mounted when every
-        service that it needs is provided.  Unmounting comes first, so that
-        a plugin is never mounted against a provider that is on its way
-        out.  With *starting*, a ``mount`` that raises is raised, as at any
-        other point of a start."""
+    def _chore(self, work: Coroutine[Any, Any, None]) -> None:
+        """Do *work* in the background, at the top: it is cancelled when the kernel stops."""
         top = self._top()
-        while True:
-            doomed = top._doomed()
-            if len(doomed) > 0:
-                await top._deactivate(doomed)
-                continue
-            for slot in top._all():
-                if slot.state is not State.pending or slot.retired or not slot.group._live:
-                    continue
-                target = slot.group._target(slot)
-                if target is not None:
-                    await slot.group._activate(slot, target, starting=starting)
-                    break
-            else:
-                return
+        chore = asyncio.create_task(work)
+        top._chores.add(chore)
+        chore.add_done_callback(top._chores.discard)
 
-    def _doomed(self) -> list[_Slot]:
-        """The active plugins to unmount now, in the order in which to
-        unmount them: the reverse of the order in which they were mounted.
-        A plugin that depends on a plugin in the list is in the list too,
-        and comes before it, because it was mounted after it."""
-        active = [slot for slot in self._all() if slot.state is State.active]
-        doomed = [slot for slot in active if slot.retired or slot.failing or slot.group._target(slot) != slot.committed]
-        while True:
-            leaving = {(slot, slot.epoch) for slot in doomed}
-            more = [slot for slot in active if slot not in doomed and any(provider in leaving for provider in slot.committed.values())]
-            if len(more) == 0:
-                break
-            doomed += more
-        return sorted(doomed, key=lambda slot: slot.seq, reverse=True)
+    async def _fault(self, fiber: _Fiber, error: Exception, *, task: bool) -> None:
+        """A plugin failed outside its own transition: a ``ready``
+        callback at a start, or one of its tasks.  The plugin is
+        unmounted after the plugins that depend on it, and is ``failed``."""
+        what = "a task of '%s' ended with an error" if task else "'%s' failed when it was told that it is ready, and stays unmounted until it is replaced"
+        logger.error(what + ": %s: %s", fiber.name, type(error).__name__, error)
+        fiber.error = error
+        self._top()._refresh()
+        await fiber.settled()
+        self._chore(self._ask(fiber, error, task=task))
 
-    async def _deactivate(self, doomed: list[_Slot]) -> None:
-        """Unmount the plugins of *doomed* in order.  The tasks of all of
-        them end before any of them is unmounted."""
-        for slot in doomed:
-            if slot.ctx is not None:
-                await slot.group._end_tasks_of(slot.ctx)
-        for slot in doomed:
-            if slot.ctx is None:
-                # It went with the group of a plugin that was unmounted before it.
-                continue
-            await slot.group._unmount(slot)
-        # Logged when all of them are unmounted, because a plugin is unmounted before the provider that it waits for.
-        for slot in reversed(doomed):
-            if slot.group._live and not slot.retired:
-                missing = ", ".join(service.__name__ for service in slot.group._missing(slot))
-                logger.info("'%s' is unmounted%s", slot.name, f", and waits for {missing}" if missing else "")
-                if slot.state is State.pending:
-                    slot.group._tell_of(PluginChanged(slot.group, slot.id, slot.name, State.pending))
-
-    async def _activate(self, slot: _Slot, target: dict[type, object], *, starting: bool) -> None:
-        """Mount the plugin of *slot* against the providers of *target*.
-
-        At a start, a ``mount`` that raises is raised here, and the caller
-        stops the group.  After the start, the kernel undoes what the
-        plugin did, marks it as failed, logs the error and returns."""
-        top = self._top()
-        handed: dict[type, object] = {}
-        ctx = Context(self, slot.id, slot.plugin, handed)
-        slot.ctx, slot.committed, slot.error = ctx, target, None
-        slot.epoch += 1
-        slot.late = set()
-        self._mounted.append(ctx)
+    async def _ask(self, fiber: _Fiber, error: BaseException, *, task: bool) -> None:
+        """Ask who takes responsibility for a plugin that failed.  When a
+        task failed and nobody does, ``Kernel.run`` stops and raises the
+        error."""
         try:
-            for service in target:
-                handed[service] = await self._hand(service, ctx)
-            await slot.plugin.mount(ctx)
-            for service in slot.plugin.provides:
-                if service not in self._services and service not in slot.late:
-                    raise NotProvided(f"'{ctx.name}' says that it provides {service.__name__}, and did not")
-            if not starting and self.started:
-                await self._tell()
-        except BaseException as error:
-            if starting:
-                raise
-            await self._unmount(slot)
-            if not isinstance(error, Exception):
-                raise
-            slot.state, slot.error = State.failed, error
-            logger.error("'%s' failed to mount, and stays unmounted until it is replaced: %s: %s", slot.name, type(error).__name__, error)
-            await self._failed(slot, error, task=False)
-            return
-        top._clock += 1
-        slot.seq = top._clock
-        slot.state = State.active
-        self._tell_of(PluginChanged(self, slot.id, slot.name, State.active))
-        if not starting and self.started:
-            self._begin()
-            logger.info("'%s' is mounted", slot.name)
+            answer = await self.events.serial(PluginFailed(self, fiber.id, fiber.name, error, task), nearest=True)
+        except Exception:
+            logger.exception("a listener of PluginFailed raised")
+            answer = False
+        if task and answer is not True:
+            self._top()._request_stop(error)
 
     def _tell_of(self, event: Told) -> None:
         """Fire one of the kernel's own events.  A listener that raises is
@@ -761,17 +956,6 @@ class Group:
             self.events.emit(event)
         except Exception:
             logger.exception("a listener of %s raised", type(event).__name__)
-
-    async def _failed(self, slot: _Slot, error: BaseException, *, task: bool) -> bool:
-        """Tell that the plugin of *slot* failed, and ask who takes
-        responsibility for it.  The result is whether a listener did."""
-        self._tell_of(PluginChanged(self, slot.id, slot.name, State.failed, error))
-        try:
-            answer = await self.events.serial(PluginFailed(self, slot.id, slot.name, error, task), nearest=True)
-        except Exception:
-            logger.exception("a listener of PluginFailed raised")
-            return False
-        return answer is True
 
     def _task_done(self, ctx: Context, task: asyncio.Task[None]) -> None:
         """Called when a task of a plugin ends, however it ends."""
@@ -784,9 +968,7 @@ class Group:
             if task in top._watched:
                 top._request_stop(None)
             return
-        chore = asyncio.create_task(self._task_failed(ctx, error))
-        top._chores.add(chore)
-        chore.add_done_callback(top._chores.discard)
+        self._chore(self._task_failed(ctx, error))
 
     async def _task_failed(self, ctx: Context, error: BaseException) -> None:
         """A task of the plugin of *ctx* ended with *error*.  The kernel
@@ -794,22 +976,13 @@ class Group:
         it as failed, and asks who takes responsibility.  When nobody
         does, ``Kernel.run`` stops and raises the error."""
         top = self._top()
-        async with self._exclusive():
-            slot = self._slots.get(ctx.id)
+        fiber = self._fibers.get(ctx.id)
+        if fiber is None or fiber.ctx is not ctx or fiber.state is not State.active or not isinstance(error, Exception):
+            # The plugin was unmounted in the meantime: there is nothing left to undo.
             logger.error("a task of '%s' ended with an error: %s: %s", ctx.name, type(error).__name__, error)
-            if slot is None or slot.ctx is not ctx or slot.state is not State.active:
-                # The plugin was unmounted in the meantime: there is nothing left to undo.
-                top._request_stop(error)
-                return
-            slot.failing = True
-            try:
-                await top._deactivate(top._doomed())
-            finally:
-                slot.failing = False
-            slot.state, slot.error = State.failed, error
-            await top._settle()
-            if not await self._failed(slot, error, task=True):
-                top._request_stop(error)
+            top._request_stop(error)
+            return
+        await self._fault(fiber, error, task=True)
 
     def _nothing_left(self) -> None:
         """After a change that a caller asked for: when ``Kernel.run`` is
@@ -830,21 +1003,6 @@ class Group:
         the error is raised.  A plugin that gives up on the deployment
         calls this.  Without ``Kernel.run``, nothing happens."""
         self._top()._request_stop(error)
-
-    async def _unmount(self, slot: _Slot) -> None:
-        """End the tasks of one plugin, and undo what it did through its context."""
-        ctx = slot.ctx
-        if ctx is None:
-            return
-        await self._end_tasks_of(ctx)
-        try:
-            await ctx.close()
-        finally:
-            if ctx in self._mounted:
-                self._mounted.remove(ctx)
-            slot.ctx, slot.committed = None, {}
-            if slot.state is State.active:
-                slot.state = State.pending
 
     async def _end_tasks_of(self, ctx: Context) -> None:
         """End the tasks that the plugin of *ctx* spawned, the last one
@@ -926,14 +1084,14 @@ class Group:
         program."""
         if service in self._services:
             raise Clash(f"{service.__name__} is provided already")
-        if self.above is not None and self.above.has(service):
+        if self.above is not None and self.above.provides(service):
             logger.info("'%s' provides %s for its group, in place of the one above", by or self.name, service.__name__)
         # An object is checked now.  What a factory makes is checked when it is handed to a plugin.
         self._services[service] = _Factory(factory) if factory is not None else fitting(service, it, f"'{by or self.name}'")
         # The provider is the plugin under *id* at its present mount.  A
         # service that is offered without a plugin is its own provider.
-        slot = self._slots.get(id) if id is not None else None
-        self._providers[service] = (slot, slot.epoch) if slot is not None else object()
+        fiber = self._fibers.get(id) if id is not None else None
+        self._providers[service] = (fiber, fiber.epoch) if fiber is not None else object()
 
         def take_away() -> None:
             self._services.pop(service, None)
@@ -942,32 +1100,33 @@ class Group:
         return take_away
 
     def _late(self, id: str, service: type) -> None:
-        """The plugin under *id* provides *service* after its ``mount``.  ``Context.later`` uses this."""
-        self._slots[id].late.add(service)
+        """The plugin under *id* provides *service* after its ``mount``.
+        ``Context.later`` uses this.  Nothing is kept: a plugin that
+        declares a service and does not provide it leaves the plugins
+        that need the service inactive."""
 
     async def _supply(self, service: type, it: object, by: str, id: str, factory: Callable[[Consumer], object] | None) -> Callable[[], None]:
         """Provide *service* after the ``mount`` of its plugin, and mount
         the plugins that were waiting for it.  ``Provision.provide`` uses this."""
-        async with self._exclusive():
-            take = self.offer(service, it, by, id, factory=factory)
-            if self._live:
-                await self._settle()
-            return take
+        take = self.offer(service, it, by, id, factory=factory)
+        if self._live:
+            await self._changed()
+        return take
 
     async def _withdraw(self, service: type, take: Callable[[], None]) -> None:
         """Stop providing *service*.  The plugins that were mounted
         against it are unmounted first, and only then is the service
         taken away.  ``Provision.withdraw`` uses this."""
-        async with self._exclusive():
-            self._leaving.add(service)
-            try:
-                if self._live:
-                    await self._settle()
-            finally:
-                self._leaving.discard(service)
-                take()
+        self._leaving.add(service)
+        try:
             if self._live:
-                self._nothing_left()
+                await self._changed()
+        finally:
+            self._leaving.discard(service)
+            take()
+        if self._live:
+            await self._changed()
+            self._nothing_left()
 
     def intercept(self, service: type, settings: Mapping[str, Any]) -> Callable[[], None]:
         """Attach *settings* to the use of *service* by the plugins of
@@ -998,10 +1157,12 @@ class Group:
         this plugin.  Each listener of ``Providing`` is around that, and
         the result must be an instance of *service*."""
         holder = self
-        while service not in holder._services or service in holder._leaving:
+        while service not in holder._services and not holder._declares(service):
             if holder.above is None:
                 raise NotProvided(f"no mounted plugin provides {service.__name__}")
             holder = holder.above
+        if service not in holder._services or service in holder._leaving:
+            raise NotProvided(f"no mounted plugin provides {service.__name__}")
         held = holder._services[service]
 
         async def made(providing: Providing) -> object:
@@ -1038,7 +1199,7 @@ class Group:
             if not task.cancelled():
                 task.exception()
             return
-        if task is asyncio.current_task():
+        if task is asyncio.current_task() or task in self._top()._asking:
             # The task is the one that asked for this: a plugin that removes or replaces itself.
             # It cannot wait for its own end, and it ends when it returns.
             return
@@ -1075,9 +1236,11 @@ class Kernel(Group):
     def __init__(self, plugins: Mapping[str, Plugin[Any]], *, root: str | Path = ".", grace: float = GRACE) -> None:
         super().__init__(plugins, root=root, grace=grace)
 
-    async def run(self) -> None:
-        """Start, run until something ends the run, and stop.  Three things
-        end it:
+    async def run(self, *, strict: bool = False) -> None:
+        """Start, run until something ends the run, and stop.  With
+        *strict*, a plugin that is not active after the start ends the
+        run with ``NotActive``, which lists each such plugin and why.
+        Three things end a run:
 
         - a task that was started at the start ends by itself without an
           error;
@@ -1092,11 +1255,14 @@ class Kernel(Group):
         self._stop_request = asyncio.Event()
         self._stop_error = None
         try:
-            async with self:
+            await self.start(strict=strict)
+            try:
                 self._watched = set(self.tasks())
                 if len(self._watched) == 0:
                     raise NothingToRun("no plugin has a task: there is nothing to run")
                 await self._stop_request.wait()
+            finally:
+                await self.stop()
         finally:
             self._stop_request = None
             self._watched = set()

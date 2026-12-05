@@ -170,7 +170,15 @@ def test_config_6_the_commands_plan_and_run(tmp_path: Path, capsys: pytest.Captu
     assert main(["plan", str(root), "--patch", str(moved)]) == 0
     assert capsys.readouterr().out.splitlines()[1:6] == ["    path: moved.db", "    cache: {}", "    tags:", "    - a", "    - b"]
     patch = written(tmp_path, "off.yml", "- id: store\n  disabled: true\n")
-    assert main(["plan", str(root), "--patch", str(patch)]) == 1 and "Unmet: 'desk' needs Store" in capsys.readouterr().err
+    # A plugin that would wait is listed all the same, and what it waits for is said.  With --strict that is an error,
+    # for ``plan`` and for ``run``: the run ends, and says which plugin is not active and why.
+    assert main(["plan", str(root), "--patch", str(patch)]) == 0
+    planned = capsys.readouterr()
+    assert planned.out.splitlines() == ["desk: DeskPlugin, needs Store, provides Desk"] and planned.err.splitlines() == ["would wait: 'desk' needs Store, and no plugin provides it"]
+    assert main(["plan", str(root), "--patch", str(patch), "--strict"]) == 1
+    capsys.readouterr()
+    assert main(["run", str(root), "--patch", str(patch), "--strict"]) == 1
+    assert "NotActive: not every plugin is active: 'desk' waits for Store" in capsys.readouterr().err
     # Neither plugin has a task, so there is nothing to run: it is said, and everything is unmounted.
     EVENTS.clear()
     assert main(["run", str(root)]) == 1 and "NothingToRun" in capsys.readouterr().err

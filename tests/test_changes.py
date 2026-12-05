@@ -10,12 +10,12 @@ import pytest
 import yaml
 from kernel_plugins import Store
 
-from firebox import Applied, Clash, Context, Entry, Kernel, NotDeclared, NotProvided, Plugin, PluginConfig, Provision, Standing, State, plugins
+from firebox import Applied, Clash, Context, Entry, Kernel, NotDeclared, NotProvided, Plugin, PluginConfig, Provision, Status, State, plugins
 
 TRACE: list[str] = []
 """What happened, in order."""
 
-ACTIVE = Standing(State.active)
+ACTIVE = Status(State.active)
 
 
 class Labelled(PluginConfig):
@@ -104,7 +104,7 @@ async def test_kernel_37_a_plugin_provides_and_withdraws_a_service_after_its_mou
     kernel = Kernel({"db": database, "uses": Uses(), "idle": Idle()})
     async with kernel:
         # The database said that its store comes later, so the start does not fail, and the plugin that needs the store waits.
-        assert TRACE == ["db mounted"] and kernel.states()["uses"] == Standing(State.pending, (Store,))
+        assert TRACE == ["db mounted"] and kernel.states()["uses"] == Status(State.inactive, (Store,))
         assert database.store is not None and not database.store.provided
         await database.store.provide(Store("first"))
         assert database.store.provided and kernel.states()["uses"] == ACTIVE and TRACE[-1] == "uses mounted on first"
@@ -112,7 +112,7 @@ async def test_kernel_37_a_plugin_provides_and_withdraws_a_service_after_its_mou
         # Withdrawing unmounts the plugin first, while it can still read the store.  Then the store is gone.
         TRACE.clear()
         await database.store.withdraw()
-        assert TRACE == ["uses unmounted from first"] and kernel.states()["uses"] == Standing(State.pending, (Store,))
+        assert TRACE == ["uses unmounted from first"] and kernel.states()["uses"] == Status(State.inactive, (Store,))
         assert not database.store.provided
         with pytest.raises(NotProvided):
             kernel.get(Store)
@@ -135,8 +135,9 @@ async def test_kernel_37_a_plugin_provides_and_withdraws_a_service_after_its_mou
         async def mount(self, ctx: Context) -> None:
             ctx.later(Store)
 
-    with pytest.raises(NotDeclared, match="'bad' provides Store and does not say that it provides it"):
-        await Kernel({"bad": Undeclared()}).start()
+    async with Kernel({"bad": Undeclared()}) as kernel:
+        error = kernel.states()["bad"].error
+        assert isinstance(error, NotDeclared) and "'bad' provides Store and does not say that it provides it" in str(error)
 
 
 async def test_kernel_38_a_group_is_given_a_new_set_of_plugins(tmp_path: Path) -> None:
@@ -147,11 +148,12 @@ async def test_kernel_38_a_group_is_given_a_new_set_of_plugins(tmp_path: Path) -
         TRACE.clear()
         applied = await kernel.apply({"store": StoreOf(Labelled(label="two")), "uses": Uses(), "b": Named(Labelled(label="b")), "idle": Idle()})
         assert applied == Applied(added=("b",), removed=("a",), replaced=("store",))
-        # What goes is unmounted first, the plugin that depends on the replaced store with it; then what comes is mounted.
-        assert TRACE == ["a unmounted", "uses unmounted from one", "store unmounted", "store mounted as two", "uses mounted on two", "b mounted as b"]
+        # What goes is unmounted first, the plugin that depends on the replaced store with it; then what comes is mounted:
+        # the plugins that need nothing in the order of the entries, and the dependent when its store is there.
+        assert TRACE == ["a unmounted", "uses unmounted from one", "store unmounted", "store mounted as two", "b mounted as b", "uses mounted on two"]
         # A plugin of the same class with equal settings is left alone: the group keeps the object that it has.
         assert list(kernel.plugins) == ["store", "uses", "b", "idle"] and kernel.plugins["idle"] is idle and kernel.plugins["uses"] is uses
-        assert all(standing == ACTIVE for standing in kernel.states().values())
+        assert all(status == ACTIVE for status in kernel.states().values())
 
         # Applying the same set again changes nothing.
         TRACE.clear()

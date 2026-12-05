@@ -159,20 +159,25 @@ async def test_kernel_33_the_kernel_fires_an_event_when_a_plugin_changes_state(c
     kernel = Kernel({"watches": Watches(), "idle": Idle()})
     async with kernel:
         # The listener hears the plugins that are mounted after it, at the start as well.
-        assert TRACE == ["watches is active", "idle is active"]
+        # It hears each state that a plugin passes through: a plugin is loading while its mount runs.
+        assert TRACE == ["watches is active", "idle is loading", "idle is active"]
         TRACE.clear()
         await kernel.add("store", HasStore())
         await kernel.add("uses", Uses())
         await kernel.remove("store")
-        assert TRACE == ["store is active", "uses is active", "uses unmounted", "store unmounted", "uses is pending", "store is removed"]
+        # The store stops providing first, and is unmounted after the plugin that reads it.
+        assert TRACE == [
+            "store is loading", "store is active", "uses is loading", "uses is active",
+            "store is unloading", "uses is unloading", "uses unmounted", "uses is inactive", "store unmounted", "store is inactive", "store is removed",
+        ]
         TRACE.clear()
-        standing = await kernel.add("breaks", Breaks())
-        assert standing.state is State.failed and TRACE == ["breaks is failed"]
+        status = await kernel.add("breaks", Breaks())
+        assert status.state is State.failed and TRACE == ["breaks is loading", "breaks is unloading", "breaks is failed"]
         # A plugin that is added and has to wait is told of as well.
         TRACE.clear()
         await kernel.remove("uses")
         await kernel.add("uses", Uses())
-        assert TRACE == ["uses is removed", "uses is pending"]
+        assert TRACE == ["uses is removed", "uses is inactive"]
 
         # A listener that raises is logged, and the kernel goes on.
         class Raises(Plugin):
@@ -223,7 +228,7 @@ async def test_kernel_34_a_task_that_ends_with_an_error_fails_its_plugin() -> No
     await until(lambda: "top asked about store, task=True" in TRACE)
     states = kernel.states()
     assert states["store"].state is State.failed and isinstance(states["store"].error, OSError)
-    assert states["uses"].state is State.pending and states["idle"].state is State.active and not running.done()
+    assert states["uses"].state is State.inactive and states["idle"].state is State.active and not running.done()
     assert TRACE == ["uses unmounted", "store unmounted", "top asked about store, task=True"]
     # A plugin ends the run with an error of its choice.
     kernel.fail(RuntimeError("enough"))

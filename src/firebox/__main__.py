@@ -29,7 +29,7 @@ import yaml
 
 from firebox.config import load, plugins
 from firebox.group import GroupConfig
-from firebox.kernel import GRACE, Group, Kernel
+from firebox.kernel import GRACE, Cycle, Group, Kernel, Unmet
 from firebox.plugin import Plugin
 
 PROGRAM = "python -m firebox"
@@ -52,6 +52,7 @@ class Level(StrEnum):
 File = Annotated[Path, typer.Argument(help="The root file of the deployment, a YAML list of entries.")]
 Patches = Annotated[list[Path] | None, typer.Option("--patch", help="A patch to lay over it; can be given more than once.")]
 Grace = Annotated[float, typer.Option(help="Seconds that a task has to end when it is asked to, before it is cancelled.")]
+Strict = Annotated[bool, typer.Option("--strict", help="Treat a plugin that is not mounted as an error: one that waits for a service, or whose mount failed.")]
 
 
 def kernel_of(file: str | Path, patches: Sequence[str | Path], grace: float = GRACE) -> Kernel:
@@ -73,13 +74,23 @@ def settings(plugin: Plugin[Any]) -> list[str]:
     return [f"    {line}" for line in text.splitlines()]
 
 
-def planned(group: Group) -> list[str]:
+def planned(group: Group, waiting: list[str] | None = None) -> list[str]:
     """A line for each plugin of *group* in the order of mounting, with
     what it needs and provides, and its settings under it.  Under a
     plugin that declares a group, the same for the plugins of that
-    group, each by its id with the group's name."""
+    group, each by its id with the group's name.
+
+    A plugin that cannot be mounted as the declarations stand is listed
+    all the same: a need that nobody provides, or a circle of needs,
+    leaves it waiting.  What is wrong is added to *waiting*, one line
+    for each group."""
     lines: list[str] = []
-    for id in group.order():
+    try:
+        group.order()
+    except (Unmet, Cycle) as problem:
+        if waiting is not None:
+            waiting.append(str(problem))
+    for id in group._order(group.plugins, unmet=False, circles=False):
         plugin = group.plugins[id]
         needs = ", ".join(one.__name__ for one in plugin.needed(group.root)) or "nothing"
         provides = ", ".join(one.__name__ for one in plugin.provides) or "nothing"
@@ -88,15 +99,22 @@ def planned(group: Group) -> list[str]:
         declared = plugin.declared_group(group.root)
         if declared is not None:
             inner, root = declared
-            lines += planned(Group(inner, root=root, above=group, name=group.path(id)))
+            lines += planned(Group(inner, root=root, above=group, name=group.path(id)), waiting)
     return lines
 
 
 @app.command()
-def plan(file: File, patch: Patches = None, grace: Grace = GRACE) -> None:
-    """Print the plugins in the order of mounting, with what each needs and provides, and its settings."""
-    for line in planned(kernel_of(file, patch or [], grace)):
+def plan(file: File, patch: Patches = None, grace: Grace = GRACE, strict: Strict = False) -> None:
+    """Print the plugins in the order of mounting, with what each needs and provides, and its settings.
+
+    A plugin that would wait, because nobody provides what it needs or because plugins need each other in a circle, is reported after the list."""
+    waiting: list[str] = []
+    for line in planned(kernel_of(file, patch or [], grace), waiting):
         print(line)
+    for problem in waiting:
+        print(f"would wait: {problem}", file=sys.stderr)
+    if strict and len(waiting) > 0:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -105,8 +123,11 @@ def run(
     patch: Patches = None,
     grace: Grace = GRACE,
     log: Annotated[Level, typer.Option(help="The level from which what the plugins log is written.")] = Level.info,
+    strict: Strict = False,
 ) -> None:
-    """Mount the plugins, run until a task of one ends, and unmount them."""
+    """Mount the plugins, run until a task of one ends, and unmount them.
+
+    A plugin that cannot be mounted does not stop the start: it waits, or it is failed, and the log says so.  With --strict such a plugin ends the run."""
     kernel = kernel_of(file, patch or [], grace)
     # Does nothing when the program that calls this has set up its logging already.
     logging.basicConfig(level=log.value.upper(), format="%(levelname)s %(name)s: %(message)s")
@@ -134,7 +155,7 @@ def run(
         if hangup is not None:
             asyncio.get_running_loop().add_signal_handler(hangup, reloaded)
         try:
-            await kernel.run()
+            await kernel.run(strict=strict)
         finally:
             if hangup is not None:
                 asyncio.get_running_loop().remove_signal_handler(hangup)
