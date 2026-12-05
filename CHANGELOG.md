@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - A service can be made for each consumer: `ctx.provide(Service, factory=make)`. The factory receives the consuming plugin's name, the settings of its scope and a way to register cleanup. `ctx.intercept(Service, settings)` attaches settings to a service for a group and the groups below. The event `Providing` is around the handing over of a service, so a plugin can wrap a service that it does not own (#9).
 - `ctx.provide` checks that the object is an instance of the service type, which can be a class or a runtime-checkable protocol, and raises `WrongService` otherwise.
