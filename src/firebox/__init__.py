@@ -19,10 +19,10 @@ Five things, after Cordis, a plugin framework for JavaScript:
 - a **plugin** says what it needs and provides, has settings, and mounts;
 - a **context** is what a plugin is handed: what it does through it is
   undone when the plugin is unmounted;
-- a **group** is some plugins that a plugin mounts under itself, with
-  services of their own: a plugin of a group is given a service of its
-  group, or else of the nearest group above.  The kernel is the group at
-  the top, and the plugin ``group`` mounts a list of entries as one;
+- a **group** is some plugins that a plugin mounts under itself.  A
+  service is shared by the whole kernel unless an entry gives it a realm
+  of its own (``isolate``).  The kernel is the group at the top, and the
+  plugin ``group`` mounts a list of entries as one;
 - an **event** is how the parts signal each other: a plugin listens to the
   events of another, and whoever owns a thing fires its events, to tell,
   to ask, or to let a listener put itself around what it does
@@ -44,17 +44,19 @@ Firebox knows nothing of what is built on it.  ``docs/kernel.md`` has the
 rules, the choices and the limits.
 
 It imports Pydantic, for a plugin's settings, PyYAML, and Typer for its
-two commands.
+two commands.  The plugin ``hmr`` also needs ``watchfiles``
+(``pip install 'firebox[hmr]'``).
 """
 
 from firebox.config import GROUP, BadEntry, Entry, beside, laid_over, load, member, patched, plugins, read, resolve
 from firebox.events import Around, Asked, Events, Next, Off, Told, answered
 from firebox.group import GroupConfig, GroupOf
+from firebox.hmr import Hmr, HmrConfig, ModulesReloaded, Reloaded, Reloader, ReloadFailed, ReloadRefused, RestartNeeded, WatcherMissing
 from firebox.kernel import GRACE, Clash, Cycle, Group, Kernel, NoSuchPlugin, NotActive, NothingToRun, NotProvided, PluginChanged, PluginFailed, PluginRemoved, PluginRevised, Status, State, Taken, Unmet
 from firebox.plugin import Applied, Consumer, Context, NotDeclared, Plugin, PluginConfig, Providing, Provision, WrongService
 from firebox.supervisor import RestartWanted, Supervisor, SupervisorConfig
 
 __all__ = [
-    "Applied", "Around", "Asked", "BadEntry", "Clash", "Consumer", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Kernel", "Next", "NoSuchPlugin", "NotActive", "NotDeclared", "NotProvided", "NothingToRun", "Off", "Plugin", "PluginChanged", "PluginConfig", "PluginFailed", "PluginRemoved", "PluginRevised", "Providing", "Provision", "RestartWanted", "Status", "State", "Supervisor", "SupervisorConfig", "Taken", "Told", "Unmet", "WrongService",
+    "Applied", "Around", "Asked", "BadEntry", "Clash", "Consumer", "Context", "Cycle", "Entry", "Events", "GRACE", "GROUP", "Group", "GroupConfig", "GroupOf", "Hmr", "HmrConfig", "Kernel", "ModulesReloaded", "Next", "NoSuchPlugin", "NotActive", "NotDeclared", "NotProvided", "NothingToRun", "Off", "Plugin", "PluginChanged", "PluginConfig", "PluginFailed", "PluginRemoved", "PluginRevised", "Providing", "Provision", "ReloadFailed", "ReloadRefused", "Reloaded", "Reloader", "RestartNeeded", "RestartWanted", "Status", "State", "Supervisor", "SupervisorConfig", "Taken", "Told", "Unmet", "WatcherMissing", "WrongService",
     "answered", "beside", "laid_over", "load", "member", "patched", "plugins", "read", "resolve",
 ]

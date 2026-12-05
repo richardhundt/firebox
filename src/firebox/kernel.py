@@ -28,8 +28,8 @@ inverse has run.  A provider that leaves stops providing first, and is
 unmounted after the plugins that read its services.
 
 A plugin can mount a **group** of plugins under itself (``Context.group``).
-A plugin of a group is given a service of its own group, or else of the
-nearest group above.  The kernel is the group at the top.
+A service is shared by the whole kernel unless an entry gives it a realm
+(``isolate``).  The kernel is the group at the top.
 
 At a start the kernel inserts every plugin and waits until nothing is in
 transition.  It then calls the ``Context.ready`` callbacks and starts the

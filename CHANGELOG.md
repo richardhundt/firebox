@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Hot module replacement.** The new built-in plugin `hmr` watches source files and loads a changed file while the kernel runs. It replaces the plugins whose code depends on the file and leaves every other plugin mounted. A file that cannot be loaded changes nothing. The plugin needs the optional dependency `watchfiles`: `pip install 'firebox[hmr]'`.
+- `Reloader` is the engine of the `hmr` plugin, and a service: `await ctx.get(Reloader).reload(files)`. New names: `Reloader`, `Reloaded`, `ReloadFailed`, `Hmr`, `HmrConfig`, `WatcherMissing`, and the events `ModulesReloaded`, `ReloadRefused` and `RestartNeeded`.
+- `GroupOf.holds(id, plugin)` tells a `group` entry which plugin its group has under an id after a reload.
 - **A group no longer hides what its plugins provide.** A service is shared by the whole kernel unless an entry gives it a realm, after the Cordis paper's isolation. A deployment in which a group and another group, or the top level, provide the same service now raises `Clash`: give such a group `isolate: true`, which is the behaviour of 0.5.0 as an option.
 - An entry has `isolate`: for a service, named by its type as `module:Class`, `true` gives a realm of the entry's own and a string the realm of that name, which every entry that names it shares. On a group entry, `true` in place of the mapping isolates every service that the group provides. `ctx.group` takes the same values as `isolate=`.
 - `Group.realm(Service)` returns the realm in which the plugins of a group read and provide a service.

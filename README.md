@@ -5,7 +5,7 @@ Firebox is a plugin microkernel for Python applications inspired by [Cordis](htt
 - **Temporal composability (revertible effects).** When a plugin is disabled or unmounted, the changes it made (event listeners, services, started servers, opened connections) are undone in reverse order, so the application returns to its prior state with no leftover leaks.
 - **Spatial composability (reactive coeffects).** A plugin reaches only the services it declared. A service is shared by the whole kernel unless an entry gives it a realm of its own, so a tenant's group keeps its stores to itself with one word, `isolate: true`. Whole groups mount and unmount while the application runs — one tenant's stack, a REST server brought up and taken down, a component replaced without downtime.
 
-The kernel is about 2,500 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
+The kernel is about 3,500 lines over `asyncio`, Pydantic and PyYAML, and it has no knowledge of what is built on it. Typical fits: long-running servers, multi-tenant control planes, applications assembled from pluggable capabilities.
 
 # Everything is a Plugin
 
@@ -193,6 +193,16 @@ When a plugin fails in a running deployment, the kernel unmounts it and asks who
   name: supervisor
   config: {restarts: 3, within: 60, give_up: stop}
 ```
+
+The built-in `hmr` plugin loads a changed source file while the deployment runs, and replaces only the plugins whose code depends on it (`pip install 'firebox[hmr]'`):
+
+```yaml
+- id: hmr
+  name: hmr
+  config: {watch: [src]}
+```
+
+A file that cannot be loaded, for example one with a syntax error, changes nothing: every plugin keeps running on the old code.
 
 Without a supervisor, a task that ends with an error stops the deployment with that error. See [docs/kernel.md](https://github.com/richardhundt/firebox/blob/main/docs/kernel.md#services) for both.
 

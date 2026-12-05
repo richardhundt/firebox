@@ -88,6 +88,14 @@ class GroupOf[C: GroupConfig = GroupConfig](Plugin[C]):
     def _gone(self) -> None:
         self.group = None
 
+    def holds(self, id: str, plugin: Plugin[Any]) -> None:
+        """The group has *plugin* under *id* now, in the place of the one
+        that was made from the same entry.  The reloader says so after it
+        made a plugin again from changed code, so that this plugin mounts
+        the new one when it is mounted again."""
+        if self._root is not None and id in self._made.get(self._root, {}):
+            self._made[self._root][id] = plugin
+
     async def reconfigure(self, config: C) -> bool | Applied:
         """Take a new list of entries while the group stays mounted: the
         plugins of the entries are applied to the group, so only what

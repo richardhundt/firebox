@@ -34,11 +34,17 @@ dependencies = [
 [project.entry-points."firebox.plugins"]
 group = "firebox:GroupOf"
 supervisor = "firebox:Supervisor"
+hmr = "firebox:Hmr"
 
 [project.optional-dependencies]
+# The file watcher of the plugin `hmr`.
+hmr = [
+  "watchfiles>=1.0",
+]
 test = [
   "pytest>=8",
   "pytest-asyncio>=1.5",
+  "watchfiles>=1.0",
 ]
 
 [project.urls]

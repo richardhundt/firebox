@@ -325,6 +325,47 @@ await ctx.events.serial(RestartWanted(ctx.home, ctx.id, "lost the connection"), 
 
 A restarted plugin starts from nothing: the kernel undoes what it did through its context and calls `mount` again. The plugins that depend on it are unmounted before it and mounted again after it.
 
+## Replacing changed code
+
+The `hmr` plugin loads a changed source file while the kernel runs. It replaces the plugins whose code imports the file's module, directly or through other modules. Every other plugin stays mounted, with its state and its connections. A plugin author writes nothing for this, because the kernel already undoes everything that a plugin did through its context.
+
+```yaml
+- id: hmr
+  name: hmr
+  config:
+    watch: [src]     # directories, relative to the deployment's root; the default is the root itself
+    debounce: 0.1    # seconds without a further change before a reload starts
+    externals: []    # modules that must never be replaced, by name
+```
+
+The plugin watches files with the package `watchfiles`, which is an optional dependency: `pip install 'firebox[hmr]'`. Without the package, the plugin's `mount` raises `WatcherMissing`.
+
+**A reload has three steps.**
+
+| Step | What the engine does |
+|---|---|
+| 1. Find the modules to load again | These are the changed modules, and every loaded module that imports one of them, directly or through other modules. The engine reads the `import` statements from each module's source, including a statement inside a function (HMR-1, HMR-2). |
+| 2. Find the stale plugins | A plugin is stale when it names one of those modules: the module of its class or of its settings, or the module of a service type that it needs, provides, isolates or intercepts. The engine looks at every plugin of the kernel, in every group (HMR-3). |
+| 3. Reload | The engine removes the modules from `sys.modules` and keeps them as a backup. It imports the new modules and makes a new plugin for each stale plugin: the new class, with the old settings validated by the new `Config`. Only then does it replace each stale plugin with `Group.replace`. A plugin that needs a service of a replaced plugin is mounted again, as after any `replace` (HMR-4). |
+
+**An example.** A deployment has three plugins. `SqliteStore` in `shop/sqlite.py` provides the service type `Store`, which `shop/stores.py` defines. `Web` in `shop/web.py` needs `Store`. `Mail` in `shop/mail.py` imports none of these modules.
+
+| Changed file | Modules loaded again | Plugins replaced |
+|---|---|---|
+| `shop/web.py` | `shop.web` | `Web`. `Store` is the same class as before, so the new `Web` finds the mounted `SqliteStore`. |
+| `shop/stores.py` | `shop.stores`, and the two modules that import it: `shop.sqlite` and `shop.web` | `SqliteStore` and `Web`. Both use the new `Store` class. `Mail` is not touched. |
+| `shop/web.py`, with a syntax error | none | none. `Web` stays mounted and keeps its state. |
+
+**Changed code that cannot be loaded changes nothing.** When an import raises, for example on a syntax error, or the old settings do not fit the new `Config`, the engine puts the old modules back and raises `ReloadFailed`. No plugin is unmounted. The `hmr` plugin logs the error and keeps watching, so the next save of a correct file is applied (HMR-5).
+
+**A swap that raises is undone.** `Group.replace` raises a `Clash` when a new plugin provides a service that another plugin provides. The engine then puts the old modules back, gives each plugin that it had already swapped its old plugin again, and raises `ReloadFailed`. So after a reload returns or raises, no plugin runs on new code beside a stale plugin on old code (HMR-6).
+
+**A plugin inside a group is replaced in its group.** The plugin that mounted the group stays mounted. A plugin that mounts a group can itself be stale, for example a `group` entry whose `isolate` or `intercept` names a service type of a reloaded module. The engine then replaces that plugin, and the new one makes its group again (HMR-7).
+
+**An external module is never loaded again.** A module is external when its source file is not under a directory of `watch`. The standard library, installed packages and firebox itself are external, and so is each module that `externals` names. When an external module changes, the engine logs `'x' changed and cannot be replaced while the kernel runs: restart it` and fires `RestartNeeded`. Firebox does not restart the process (HMR-8).
+
+**A program can ask for a reload itself.** The `hmr` plugin provides its engine as the service `Reloader`. `await ctx.get(Reloader).reload(files)` takes the changed files and returns a `Reloaded` with the modules that were loaded again, the paths of the plugins that were replaced, and the external modules that were skipped. A program without the plugin makes the engine itself and calls the same method: `await Reloader(kernel, roots=["src"]).reload(files)`. The engine alone does not need `watchfiles`. The engine fires two events on the top-level group's `events`: `ModulesReloaded` after a reload, and `ReloadRefused` after a reload that failed. `ReloadRefused` carries the `ReloadFailed` error.
+
 ## Events
 
 Plugins signal each other with typed events.
@@ -478,6 +519,20 @@ Each rule has a test of the same number in `tests/`.
 | CONFIG-12 | `run` writes what a plugin changed of its own entry into the patch beside the root file, which it makes when it is not there: the new settings, or `disabled: true`, for a plugin inside a group under the group's entries. The root file and a named patch are not written. The next start reads the change. A patch changes the entries of a group by their ids, so the group's other entries stay as they are. |
 | CONFIG-13 | An entry's `isolate` names the realm of a service by the service's type as `module:Class`, or is `true` for a group. The plugin of the entry carries it, a patch is laid over it, and `plan` prints it. `plan` refuses a deployment in which two plugins provide one service in one realm. |
 
+### Replacing changed code
+
+| Rule | |
+|---|---|
+| HMR-1 | `Reloader.imports` returns the loaded modules that a module imports. It reads them from the `import` statements of the module's source: absolute and relative ones, a module that is taken from its package (`from shop import util`), and a statement inside a function. A module is external when its source file is not under a root, when it is part of firebox, or when `externals` names it. |
+| HMR-2 | The modules that a reload loads again are the changed modules and every loaded module that imports one of them, directly or through other modules. A module that only shares an unchanged module with them is not loaded again, and neither is an external module. |
+| HMR-3 | A plugin is stale when it names a module that is loaded again: the module of its class or its settings, or of a service type under `needs`, `provides`, `declares`, `isolate` or `intercept`. Every plugin of the kernel is considered, in every group. A stale plugin of a group whose owner is stale is left to the new owner. |
+| HMR-4 | A reload replaces each stale plugin by a plugin of the new class with the old settings, and no other plugin. When a service type is loaded again, its provider and its consumers are replaced together, and they are all active afterwards. The engine fires `ModulesReloaded`. |
+| HMR-5 | When a new module cannot be imported, or the old settings do not fit the new `Config`, `reload` raises `ReloadFailed`. No plugin is unmounted, the old modules are in `sys.modules` again, and the engine fires `ReloadRefused`. A later reload of a correct file is applied, with the old settings. |
+| HMR-6 | When `Group.replace` raises during a reload, each plugin that was already swapped gets its old plugin again, the old modules are in `sys.modules` again, and `reload` raises `ReloadFailed` with the error as its cause. |
+| HMR-7 | A stale plugin of a group is replaced in its group, and the plugin that mounted the group stays mounted. When that plugin is mounted again later, it mounts the new plugin. A stale plugin that mounts a group is replaced, and the new one makes its group again. |
+| HMR-8 | A changed external module is not loaded again. `reload` names it in `Reloaded.skipped` and fires `RestartNeeded`. A changed file that is no loaded module does nothing. |
+| HMR-9 | The `hmr` plugin provides the `Reloader`, watches the directories of `watch`, and reloads after a source file changed. |
+
 ## Design choices
 
 ### Services and mount order
@@ -536,6 +591,19 @@ Each rule has a test of the same number in `tests/`.
 - **An event's class identifies it and determines how it is fired.** A listener is statically typed, and `on` checks its signature at registration, not when the event is fired. Listeners import an event class from its owner's module, so a reader can find an owner's events there. *Cost:* an owner cannot fire one event with the methods of two kinds, for example with both `emit` and `serial`.
 - **`emit` and `bail` raise `TypeError` for a coroutine-function listener.** Neither method awaits anything, so the coroutine that such a listener returns would never run.
 
+### Replacing changed code
+
+The engine follows section 5.2.2 of the Cordis paper. It differs in these points:
+
+- **It imports every new module before it unmounts a plugin.** The paper's Algorithm 10 unmounts each stale component before it imports the component's new module, and after a failed import it mounts every stale component again from the old module. Here a failed import touches no plugin. The paper's guarantee holds: the system is never left half-reloaded. A file that is saved with a syntax error is the common failure in development, and restarting plugins for it would drop their state and end on the same code. Cordis's implementation imports first as well.
+- **It loads again only the changed modules and the modules that import them.** The paper's Algorithm 9 also loads again unchanged modules that a stale component imports. Cordis names a service by a string, so two components can hold different copies of a module. Firebox names a service by a type: a plugin with a second copy of a module would not find the plugins that hold the first. Cordis's implementation uses the same rule as firebox.
+- **A plugin's modules include those of the service types that its entry names.** An entry names a type as text under `isolate` and `intercept`, so no `import` statement shows it.
+- **A module is external by its place on disk.** The paper takes the set of externals as given. Here a module is external when its file is not under a watched directory, so the standard library and installed packages are never imported twice. *Cost:* a package that is installed in editable mode outside the watched directories is not replaced, unless its directory is added to `watch`.
+- **A changed external module is reported, and the process is not restarted.** Firebox has no daemon that could restart it. Whoever runs the process decides.
+- **The engine is a service.** A program can ask for a reload without a file watcher, and the tests do.
+- **`watchfiles` is an optional dependency.** Only the `hmr` plugin imports it.
+- **The engine deletes the cached bytecode of a module that it removes.** Python trusts a `.pyc` file by the source's modification time in whole seconds and its size, which two quick saves can share.
+
 ### Deployment files
 
 - **Entry points for short names; `module:Class` for the rest.** A package declares its plugins once, as entry points, and a deployment's own module does not have to be packaged. *Cost:* every application in one environment shares the entry-point group `firebox.plugins`.
@@ -566,7 +634,7 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 | A provider is a function from settings to a value, so each consumer can get a value of its own | `ctx.provide(Service, factory=make)` |
 | The loader applies a changed configuration file to the running system | `Group.apply`, and `SIGHUP` under `python -m firebox run`. |
 | A changed configuration restarts a component, unless the component takes it in place | The same: `Plugin.reconfigure` |
-| The loader replaces modules whose source changed | Not built, and not planned. A reloaded Python module yields new classes, and a service is identified by its class. |
+| A changed source file is loaded while the system runs, and the components that depend on it are replaced (`@cordisjs/hmr`) | The `hmr` plugin ("Replacing changed code"). It imports every new module before it unmounts a plugin, and it loads again only the changed modules and the modules that import them. |
 | A component that failed is not retried until it is revised | The same in the kernel. The `supervisor` plugin restarts failed plugins by a policy, which Cordis does not have. |
 | A group of entries, and `include` for a file of entries | The built-in `group` plugin, with `include` and `entries`. |
 | Interception metadata is consulted each time a service is used, so it changes without a reload | The same: `consumer.settings` is computed at each read. The event `Providing`, which is around the handing over of a service, is firebox's own. |
@@ -587,6 +655,10 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 - **A new factory and a new `Providing` listener reach a plugin when it is mounted.** A plugin that is already running keeps the object it has, until it is replaced. Metadata is different: it reaches a running plugin at the next read ("Services").
 - **A write-back loses the comments of the patch file.** `python -m firebox run` reads the patch beside the root file, changes one entry and writes the file again as plain YAML.
 - **`ctx.revise` needs a plugin that is made from its settings alone.** When the plugin does not take the settings in place, the kernel makes a new one with `type(plugin)(config)`.
+- **Module replacement does not see a dynamic import.** The engine reads `import` statements. A module that a plugin loads with `importlib.import_module(name)` does not count as imported, so a change to it does not make the plugin stale.
+- **Module replacement needs a plugin that is made from its settings alone,** as `ctx.revise` does, and a class that is defined at the top level of its module or inside another class. A reload that needs any other plugin raises `ReloadFailed`.
+- **A module that is loaded again starts from nothing.** Its module-level variables are set anew. An object of an old class that an untouched plugin received at runtime stays an object of the old class.
+- **A package whose `__init__` imports its own modules is loaded again as a whole** when one of those modules changes, with every plugin that imports the package.
 - **A task that ends without an error is not a failure.** `run` stops when such a task was started at the start, and nothing happens when it belongs to a plugin that was added later.
 - **A `mount` that has begun runs to its end.** The kernel does not interrupt it when the plugin's services change meanwhile: it unmounts the plugin right after the `mount`. A `mount` that never returns keeps its plugin `loading` for ever.
 - **`run` watches only the tasks that exist when the kernel finishes starting.** A task in a group mounted later is not watched: when that task ends, the kernel keeps running.
