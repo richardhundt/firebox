@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - **A run no longer ends because a task ends.** `Kernel.run` and `python -m firebox run` last until the run is ended: a plugin calls the new `ctx.home.finish()` or `ctx.home.fail(error)`, the process receives `SIGINT` or `SIGTERM`, or the caller cancels `run`. A deployment that ended because its task returned must now call `finish()`.
 - **A plugin whose task fails no longer ends the run.** It stays `failed`, as a plugin whose `mount` fails does, and the other plugins keep running. With `--strict` or `run(strict=True)`, a plugin that fails while the kernel runs ends the run with its error, unless a listener of `PluginFailed` takes responsibility. That now includes a `mount` that fails after the start.

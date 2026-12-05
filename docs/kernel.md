@@ -70,7 +70,7 @@ Firebox has no knowledge of the application that is built on it. To make a libra
 | A program cancels the task that awaits `run` | Everything is unmounted. |
 | Under `strict`: a plugin fails, and no listener takes responsibility | `run` raises the plugin's error ("Failures and supervision"). |
 
-A task that ends does not end the run, and a kernel whose plugins have no task runs as well (KERNEL-6, KERNEL-28).
+A task that ends by itself does not end the run, and its plugin stays active. A kernel whose plugins have no task runs as well (KERNEL-6, KERNEL-28).
 
 **The tasks end before any plugin is unmounted.** A task that ends when it is stopped never uses a service that another plugin has already torn down. For example, a server does not serve a route after the route's plugin has closed the store that the route reads. The one exception is a task that ignores cancellation, which the kernel leaves behind (see the next paragraph).
 
@@ -309,7 +309,7 @@ A listener of `PluginChanged` or `PluginRemoved` is a plain function. When such 
 
 **A failed plugin does not end the run.** When no listener takes responsibility, the plugin stays `failed`, a plugin that needs one of its services waits, and the other plugins keep running (KERNEL-26, KERNEL-34). A deployment that must stop instead has two ways to say so:
 
-- **`--strict`, or `Kernel.run(strict=True)`.** A plugin that fails while a strict run runs ends the run: `run` unmounts everything and raises the plugin's error. This holds for a task and for a `mount`, also of a plugin that was added after the start. A listener that takes responsibility prevents it.
+- **`--strict`, or `Kernel.run(strict=True)`.** A plugin that fails while a strict run runs ends the run: `run` unmounts everything and raises the plugin's error. This holds when a task fails and when a `mount` raises, and it holds for a plugin that was added after the start. A listener that takes responsibility prevents it.
 - **The `supervisor` plugin with `give_up: stop`,** which ends the run when its policy allows no further restart.
 
 A plugin can also end a run itself with `ctx.home.fail(error)`.
@@ -333,7 +333,7 @@ A plugin can also end a run itself with `ctx.home.fail(error)`.
 | `within` | The length, in seconds, of the window in which restarts are counted. | 60 |
 | `delay` | The seconds to wait before the first restart. | 1 |
 | `backoff` | The factor by which the wait grows with each further restart within the window. | 2 |
-| `give_up` | What happens when the supervisor gives up. `stop` ends the run with the plugin's error. `leave` leaves the plugin failed and the rest running. | `stop` |
+| `give_up` | What happens when the supervisor gives up. `stop` ends the run: everything is unmounted, and `run` raises the plugin's error. `leave` leaves the plugin failed and the rest running. | `stop` |
 
 A plugin that knows that it is unhealthy asks for a restart itself. It fires `RestartWanted`, an `Asked` event, and the nearest supervisor answers:
 
