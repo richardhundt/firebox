@@ -58,7 +58,7 @@ from typing import Any, Self, cast
 
 from firebox.config import laid_over
 from firebox.events import Asked, Events, Told
-from firebox.plugin import NOTHING, Consumer, Context, Plugin, Providing, WrongService
+from firebox.plugin import NOTHING, Applied, Consumer, Context, Plugin, PluginConfig, Providing, WrongService
 
 GRACE = 10.0
 """How long a task has to end when it is asked to, in seconds."""
@@ -151,6 +151,19 @@ class PluginRemoved(Told):
 
 
 @dataclass(frozen=True)
+class PluginRevised(Told):
+    """A plugin revised its own entry: it gave itself new settings
+    (``Context.revise``), or took itself out (``Context.disable``),
+    and then ``config`` is ``None``.  Whoever keeps the deployment
+    writes the change down: ``python -m firebox run`` does."""
+
+    group: Group
+    id: str
+    name: str
+    config: PluginConfig | None
+
+
+@dataclass(frozen=True)
 class PluginFailed(Asked[bool]):
     """A plugin failed while the kernel runs, and the kernel asks who
     takes responsibility for it.
@@ -180,17 +193,15 @@ class _Factory:
         self.make = make
 
 
-def unchanged(held: Plugin[Any], new: Plugin[Any], root: Path) -> bool:
-    """Whether *new* is the plugin *held* again: the same class with
-    equal settings.  For a plugin that declares its group, the plugins
-    of the group are compared in the same way, so a changed entry in a
-    file that the group includes is found."""
-    if type(held) is not type(new) or held.config != new.config:
-        return False
-    was, now = held.declared_group(root), new.declared_group(root)
-    if was is None or now is None:
-        return was is None and now is None
-    return was[1] == now[1] and was[0].keys() == now[0].keys() and all(unchanged(was[0][id], now[0][id], was[1]) for id in was[0])
+def declared(plugin: Plugin[Any], root: Path) -> None:
+    """Make the plugins of each group that *plugin* declares, at any
+    depth.  An entry of such a group that is wrong raises here, before
+    anything of a running group is changed."""
+    found = plugin.declared_group(root)
+    if found is not None:
+        inner, within = found
+        for one in inner.values():
+            declared(one, within)
 
 
 def fitting[T](service: type[T], value: object, by: str) -> T:
@@ -205,18 +216,6 @@ def fitting[T](service: type[T], value: object, by: str) -> T:
     if not fits:
         raise WrongService(f"{by} gives an object of type {type(value).__name__} as {service.__name__}, which it is not")
     return cast(T, value)
-
-
-@dataclass(frozen=True)
-class Applied:
-    """What ``Group.apply`` did, as the ids of the plugins concerned."""
-
-    added: tuple[str, ...] = ()
-    removed: tuple[str, ...] = ()
-    replaced: tuple[str, ...] = ()
-    """Plugins of another class, or with other settings that they did not take in place."""
-    updated: tuple[str, ...] = ()
-    """Plugins that took other settings in place (``Plugin.reconfigure``)."""
 
 
 class _Fiber:
@@ -395,6 +394,8 @@ class Group:
     def __init__(self, plugins: Mapping[str, Plugin[Any]], *, root: str | Path = ".", grace: float = GRACE, above: Group | None = None, name: str = "") -> None:
         self.plugins = dict(plugins)
         self.above = above
+        self.owner: Plugin[Any] | None = None
+        """The plugin that mounted this group; at the top, none."""
         self.name = name
         """The name of the group with the names of the groups above it:
         ``acme``, ``acme/eu``.  At the top it is empty."""
@@ -671,6 +672,7 @@ class Group:
         of the new group is in transition: a plugin of it that waits for
         a service is ``inactive`` then."""
         group = Group(plugins, root=root, grace=self.grace, above=self, name=self.path(name))
+        group.owner = owner._plugin
         group._clashes_below()
         self._below.append(group)
         group.events.join(self.events)
@@ -804,35 +806,62 @@ class Group:
     async def apply(self, plugins: Mapping[str, Plugin[Any]]) -> Applied:
         """Make *plugins* the plugins of the group, also while it runs,
         with as little change as that takes.  The plugins are compared
-        with the present ones by id:
+        with the present ones by id, and each difference gets the least
+        disruptive operation:
 
         - a new id is added, and an id that is gone is removed;
-        - a plugin of the same class with equal settings is left alone,
-          unless it declares its group and a plugin of that group
-          changed: then it is replaced, with its group;
+        - a plugin of another class is replaced;
         - a plugin of the same class with other settings is asked to
-          take them in place (``Plugin.reconfigure``), and replaced
-          when it does not;
-        - a plugin of another class is replaced.
+          take them in place (``Plugin.reconfigure``), and replaced when
+          it does not;
+        - a plugin that mounts a group takes the new plugins of its group
+          in place, by these same rules, so only what changed inside the
+          group is unmounted;
+        - a plugin whose entry carries other metadata (``intercept``)
+          gets the new metadata, and nothing is unmounted.
 
         The kernel unmounts what goes before it mounts what comes, and
         the plugins that depend on a changed plugin follow as for
-        ``add``, ``remove`` and ``replace``.  ``Clash`` is raised for
-        the new set before anything changes.  The result says what was
-        done."""
-        same = {id for id, plugin in plugins.items() if id in self.plugins and unchanged(self.plugins[id], plugin, self.root)}
-        final: dict[str, Plugin[Any]] = {id: self.plugins[id] if id in same else plugin for id, plugin in plugins.items()}
-        self._clashes(final)
+        ``add``, ``remove`` and ``replace``.  ``Clash``, and an entry of a
+        declared group that is wrong, are raised before anything changes.
+        The result says what was done, a plugin inside a group by its
+        path."""
+        self._clashes(plugins)
+        for plugin in plugins.values():
+            declared(plugin, self.root)
+        final: dict[str, Plugin[Any]] = {}
+        kept: set[str] = set()
+        result = Applied()
         updated: list[str] = []
+        intercepted: list[str] = []
         for id, plugin in plugins.items():
-            held = self._fibers.get(id)
-            if held is None or id in same or type(held.plugin) is not type(plugin) or held.plugin.config == plugin.config or held.state is not State.active:
+            fiber = self._fibers.get(id)
+            held = None if fiber is None else fiber.plugin
+            final[id] = plugin
+            if fiber is None or held is None or type(held) is not type(plugin):
                 continue
-            if await held.plugin.reconfigure(plugin.config):
-                held.plugin.config = plugin.config
-                final[id] = held.plugin
-                updated.append(id)
-        kept = same | set(updated)
+            groups = held.declared_group(self.root) is not None
+            if held.config == plugin.config and not groups:
+                kept.add(id)
+            elif fiber.state is State.active:
+                took = await held.reconfigure(plugin.config)
+                if took is False:
+                    continue
+                held.config = plugin.config
+                kept.add(id)
+                if isinstance(took, Applied):
+                    result += took.under(id)
+                else:
+                    updated.append(id)
+            elif held.config == plugin.config:
+                # A group that is not mounted now: its plugins are compared when it is.
+                kept.add(id)
+            else:
+                continue
+            final[id] = held
+            if held.intercept != plugin.intercept:
+                held.intercept = plugin.intercept
+                intercepted.append(id)
         removed = [id for id in self.plugins if id not in plugins]
         replaced = [id for id in plugins if id in self.plugins and id not in kept]
         added = [id for id in plugins if id not in self.plugins]
@@ -853,7 +882,31 @@ class Group:
                 if self._fibers[id].state is State.inactive:
                     self._tell_of(PluginChanged(self, id, self.path(id), State.inactive))
             self._nothing_left()
-        return Applied(tuple(added), tuple(removed), tuple(replaced), tuple(updated))
+        return Applied(tuple(added), tuple(removed), tuple(replaced), tuple(updated), tuple(intercepted)) + result
+
+    async def revise(self, id: str, config: PluginConfig) -> Status:
+        """Give the plugin under *id* new settings: it takes them in place
+        (``Plugin.reconfigure``), or else a plugin of the same class that
+        is made from *config* takes its place.  The kernel then fires
+        ``PluginRevised``.  ``Context.revise`` uses this."""
+        fiber = self._fiber(id)
+        held = fiber.plugin
+        took = await held.reconfigure(config) if fiber.state is State.active else False
+        if took is False:
+            new = type(held)(config)
+            new.intercept = held.intercept
+            await self.replace(id, new)
+        else:
+            held.config = config
+        self._tell_of(PluginRevised(self, id, self.path(id), config))
+        return self._status(self._fiber(id))
+
+    async def disable(self, id: str) -> None:
+        """Take the plugin under *id* out of the group, as its own
+        decision, and fire ``PluginRevised`` with no settings.
+        ``Context.disable`` uses this."""
+        await self.remove(id)
+        self._tell_of(PluginRevised(self, id, self.path(id), None))
 
     def states(self) -> dict[str, Status]:
         """The state of each plugin of the group, by id."""
@@ -1141,14 +1194,26 @@ class Group:
 
         return take_away
 
-    def _settings_for(self, service: type) -> dict[str, Any]:
-        """The settings attached to *service* for a plugin of this group:
-        those of the top-level group first, and those of this group last,
-        so that the nearest group wins."""
-        merged: dict[str, Any] = {} if self.above is None else self.above._settings_for(service)
+    def _carried(self, service: type) -> dict[str, Any]:
+        """The metadata that the contexts carry for *service* for a plugin
+        of this group: of the top-level group first and of this group
+        last, so that the nearest group wins.  In each group, the entry
+        of the plugin that mounted the group comes before what plugins
+        attached with ``Context.intercept``."""
+        merged: dict[str, Any] = {} if self.above is None else self.above._carried(service)
+        if self.owner is not None:
+            merged = laid_over(merged, self.owner.intercept.get(service, {}))
         for settings in self._settings.get(service, []):
             merged = laid_over(merged, settings)
         return merged
+
+    def _settings_for(self, service: type, plugin: Plugin[Any]) -> dict[str, Any]:
+        """The metadata for the use of *service* by *plugin*, a plugin of
+        this group, as it is now: what the plugin declares, then what the
+        contexts carry, then what the plugin's own entry carries.  A later
+        one wins."""
+        merged = laid_over(plugin.declares.get(service, {}), self._carried(service))
+        return laid_over(merged, plugin.intercept.get(service, {}))
 
     async def _hand(self, service: type, ctx: Context) -> object:
         """The object that the plugin of *ctx* gets for *service*.
@@ -1168,7 +1233,8 @@ class Group:
         async def made(providing: Providing) -> object:
             if not isinstance(held, _Factory):
                 return held
-            value = held.make(Consumer(ctx.name, self._settings_for(service), ctx.defer))
+            plugin = ctx._plugin
+            value = held.make(Consumer(ctx.name, lambda: self._settings_for(service, plugin), ctx.defer))
             return await value if inspect.isawaitable(value) else value
 
         value = await self.events.waterfall(Providing(service, ctx.name), made)

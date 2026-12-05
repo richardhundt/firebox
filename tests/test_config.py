@@ -1,4 +1,4 @@
-"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-9)."""
+"""A deployment as a YAML file (``docs/kernel.md``, CONFIG-1 to CONFIG-12)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ import pytest
 from kernel_plugins import EVENTS, DeskPlugin, Kind, Store, StoreConfig, StorePlugin, Wide, WideConfig
 
 from firebox import GRACE, BadEntry, Entry, GroupOf, Kernel, Unmet, laid_over, load, member, patched, plugins, read, resolve
-from firebox.__main__ import kernel_of, main
+import yaml
+
+from firebox.__main__ import kernel_of, main, written_back
 
 ROOT = """
 # A list of entries: an id, the name of the plugin, and its settings.
@@ -279,3 +281,85 @@ def test_config_9_run_applies_the_deployment_file_again_on_a_hangup(tmp_path: Pa
             process.kill()
             process.wait()
     assert process.returncode == 0 and lines()[-1] == "a unmounted"
+
+
+def test_config_11_an_entry_carries_metadata_for_its_use_of_a_service(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = written(
+        tmp_path,
+        "firebox.yml",
+        "- id: store\n  name: kernel_plugins:StorePlugin\n"
+        "- id: desk\n  name: kernel_plugins:DeskPlugin\n  intercept:\n    kernel_plugins:Store: {readonly: true, limit: 1}\n",
+    )
+    # The service is named by its type, as a plugin is: the plugin of the entry carries the metadata under that type.
+    made = plugins(load(root))
+    assert made["desk"].intercept == {Store: {"readonly": True, "limit": 1}} and made["store"].intercept == {}
+    # A patch lays its metadata over the entry's, member by member.
+    patch = written(tmp_path, "more.yml", "- id: desk\n  intercept:\n    kernel_plugins:Store: {limit: 5}\n")
+    assert plugins(load(root, patch))["desk"].intercept == {Store: {"readonly": True, "limit": 5}}
+    # ``plan`` prints it under the plugin.
+    assert main(["plan", str(root)]) == 0
+    assert "    intercept kernel_plugins:Store: {'readonly': True, 'limit': 1}" in capsys.readouterr().out.splitlines()
+    # What is named must be a type that is there.
+    for name, said in (("kernel_plugins:Nowhere", "there is no 'kernel_plugins:Nowhere'"), ("kernel_plugins:EVENTS", "is not a type"), ("Store", "is not of the form module:name")):
+        wrong = written(tmp_path, "wrong.yml", f"- id: desk\n  name: kernel_plugins:DeskPlugin\n  intercept:\n    {name}: {{}}\n")
+        with pytest.raises(BadEntry, match=said):
+            plugins(load(wrong))
+
+
+def test_config_12_run_writes_what_a_plugin_changed_of_its_own_entry_into_the_patch_beside_the_root(tmp_path: Path) -> None:
+    # Written down by hand: new settings for a plugin, and for a plugin inside a group; a plugin that took itself out.
+    root = tmp_path / "shop.yml"
+    assert written_back(root, "store", StoreConfig(path="other.db")) == tmp_path / "shop.patch.yml"
+    written_back(root, "acme/eu/store", StoreConfig(path="eu.db"))
+    written_back(root, "desk", None)
+    assert yaml.safe_load((tmp_path / "shop.patch.yml").read_text()) == [
+        {"id": "store", "config": {"path": "other.db", "cache": {}, "tags": []}},
+        {"id": "acme", "config": {"entries": [{"id": "eu", "config": {"entries": [{"id": "store", "config": {"path": "eu.db", "cache": {}, "tags": []}}]}}]}},
+        {"id": "desk", "disabled": True},
+    ]
+    # A plugin inside a group is written under the group's entries, and a patch changes that one entry of the group:
+    # the other entries of the group stay as the root file has them.
+    grouped = written(
+        tmp_path,
+        "grouped.yml",
+        "- id: acme\n  name: group\n  config:\n    entries:\n"
+        "      - {id: store, name: \"kernel_plugins:StorePlugin\", config: {path: a.db}}\n"
+        "      - {id: desk, name: \"kernel_plugins:DeskPlugin\"}\n",
+    )
+    written_back(grouped, "acme/store", StoreConfig(path="revised.db"))
+    inner = plugins(load(grouped))["acme"].declared_group(tmp_path)
+    assert inner is not None and sorted(inner[0]) == ["desk", "store"] and inner[0]["store"].config.model_dump()["path"] == "revised.db"
+    # Settings that are written later take the place of the ones before, and a plugin that has settings again is not disabled.
+    written_back(root, "desk", StoreConfig(path="desk.db"))
+    assert yaml.safe_load((tmp_path / "shop.patch.yml").read_text())[2] == {"id": "desk", "config": {"path": "desk.db", "cache": {}, "tags": []}}
+
+    # ``run`` does it for a plugin that revises its own entry while the deployment runs.
+    here = Path(__file__).parent
+    environment = os.environ | {"PYTHONPATH": os.pathsep.join([str(here.parent / "src"), str(here)])}
+    trace = tmp_path / "trace.txt"
+    trace.write_text("")
+
+    def revises(id: str, word: str) -> str:
+        return f"- id: {id}\n  name: kernel_plugins:RevisesPlugin\n  config: {{word: {word}, file: {trace}}}\n"
+
+    deployment = written(tmp_path, "firebox.yml", revises("a", "one") + revises("b", "bye") + revises("c", "stay"))
+    process = subprocess.Popen([sys.executable, "-m", "firebox", "run", str(deployment)], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 20
+        while sorted(trace.read_text().splitlines()) != ["a says one", "a says two", "b says bye", "c says stay"] or not (tmp_path / "firebox.patch.yml").is_file():
+            assert time.monotonic() < deadline, trace.read_text()
+            time.sleep(0.02)
+        time.sleep(0.2)
+        process.send_signal(signal.SIGINT)
+        _, said = process.communicate(timeout=20)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert process.returncode == 0, said
+    kept = {entry["id"]: entry for entry in yaml.safe_load((tmp_path / "firebox.patch.yml").read_text())}
+    assert kept == {"a": {"id": "a", "config": {"word": "two", "file": str(trace)}}, "b": {"id": "b", "disabled": True}}
+    assert "'a' revised its settings: written to" in said and "'b' disabled itself: written to" in said
+    # The next start reads the patch: the plugin has the settings that it gave itself, and the other is not mounted.
+    again = plugins(load(deployment))
+    assert sorted(again) == ["a", "c"] and again["a"].config.model_dump() == {"word": "two", "file": str(trace)}

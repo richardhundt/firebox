@@ -30,7 +30,7 @@ from typing import Any
 
 from firebox.config import Entry, patched, plugins, read
 from firebox.kernel import Group
-from firebox.plugin import Context, Plugin, PluginConfig
+from firebox.plugin import Applied, Context, Plugin, PluginConfig
 
 
 class GroupConfig(PluginConfig):
@@ -58,6 +58,7 @@ class GroupOf[C: GroupConfig = GroupConfig](Plugin[C]):
         self.group: Group | None = None
         """The group, while this plugin is mounted."""
         self._made: dict[Path, dict[str, Plugin[Any]]] = {}
+        self._root: Path | None = None
 
     def entries(self, root: Path) -> list[Entry]:
         """The entries of the group: the included ones, with the entries
@@ -86,8 +87,32 @@ class GroupOf[C: GroupConfig = GroupConfig](Plugin[C]):
         return self.plugins(root), self.within(root)
 
     async def mount(self, ctx: Context) -> None:
+        self._root = ctx.root
         self.group = await ctx.group(self.plugins(ctx.root), root=self.within(ctx.root))
         ctx.defer(self._gone)
 
     def _gone(self) -> None:
         self.group = None
+
+    async def reconfigure(self, config: C) -> bool | Applied:
+        """Take a new list of entries while the group stays mounted: the
+        plugins of the entries are applied to the group, so only what
+        changed inside it is unmounted.  A file that the group includes
+        is read again.  The result is what changed inside.
+
+        When a setting other than the entries differs, the answer is
+        ``False``, and the kernel replaces the plugin with its group."""
+        if self.group is None or self._root is None:
+            return False
+        if config.model_dump(exclude={"entries"}) != self.config.model_dump(exclude={"entries"}):
+            return False
+        root, held = self._root, self.config
+        self.config = config
+        try:
+            new = plugins(self.entries(root))
+        except BaseException:
+            self.config = held
+            raise
+        applied = await self.group.apply(new)
+        self._made[root] = dict(self.group.plugins)
+        return applied

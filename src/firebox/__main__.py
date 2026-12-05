@@ -27,10 +27,10 @@ from typing import Annotated, Any, NoReturn
 import typer
 import yaml
 
-from firebox.config import load, plugins
+from firebox.config import beside, load, plugins
 from firebox.group import GroupConfig
-from firebox.kernel import GRACE, Cycle, Group, Kernel, Unmet
-from firebox.plugin import Plugin
+from firebox.kernel import GRACE, Cycle, Group, Kernel, PluginRevised, Unmet
+from firebox.plugin import Plugin, PluginConfig
 
 PROGRAM = "python -m firebox"
 logger = logging.getLogger("firebox")
@@ -74,6 +74,41 @@ def settings(plugin: Plugin[Any]) -> list[str]:
     return [f"    {line}" for line in text.splitlines()]
 
 
+def written_back(file: Path, name: str, config: PluginConfig | None) -> Path:
+    """Write down that the plugin *name* revised its own entry: its new
+    settings, or with no *config* that it is disabled.  *name* is the
+    plugin's id with the ids of its groups before it, ``acme/store``.
+
+    The change goes into the patch beside the root file *file*, which
+    ``load`` reads without being named, and which is made when it is
+    not there.  The root file and a named patch are never written.  The
+    result is the file that was written."""
+    patch = beside(file)
+    found = yaml.safe_load(patch.read_text(encoding="utf-8")) if patch.is_file() else None
+    entries: list[dict[str, Any]] = found if isinstance(found, list) else []
+    *groups, id = name.split("/")
+    level = entries
+    for group in groups:
+        level = entry_of(level, group).setdefault("config", {}).setdefault("entries", [])
+    entry = entry_of(level, id)
+    if config is None:
+        entry["disabled"] = True
+    else:
+        entry["config"] = config.model_dump(mode="json", exclude_none=True)
+        entry.pop("disabled", None)
+    patch.write_text(yaml.safe_dump(entries, sort_keys=False, default_flow_style=False, allow_unicode=True), encoding="utf-8")
+    return patch
+
+
+def entry_of(entries: list[dict[str, Any]], id: str) -> dict[str, Any]:
+    """The entry *id* of *entries*, added when it is not there."""
+    for entry in entries:
+        if entry.get("id") == id:
+            return entry
+    entries.append({"id": id})
+    return entries[-1]
+
+
 def planned(group: Group, waiting: list[str] | None = None) -> list[str]:
     """A line for each plugin of *group* in the order of mounting, with
     what it needs and provides, and its settings under it.  Under a
@@ -96,6 +131,8 @@ def planned(group: Group, waiting: list[str] | None = None) -> list[str]:
         provides = ", ".join(one.__name__ for one in plugin.provides) or "nothing"
         lines.append(f"{group.path(id)}: {type(plugin).__name__}, needs {needs}, provides {provides}")
         lines += settings(plugin)
+        for service, carried in plugin.intercept.items():
+            lines.append(f"    intercept {service.__module__}:{service.__name__}: {carried}")
         declared = plugin.declared_group(group.root)
         if declared is not None:
             inner, root = declared
@@ -151,6 +188,16 @@ def run(
             reloads.add(task)
             task.add_done_callback(reloads.discard)
 
+        def revised(change: PluginRevised) -> None:
+            # A plugin revised its own entry: the change is written down, so that the next start and the next reload have it.
+            try:
+                where = written_back(Path(file), change.name, change.config)
+            except Exception as raised:
+                logger.error("what '%s' changed of its own entry was not written: %s: %s", change.name, type(raised).__name__, raised)
+                return
+            logger.info("'%s' %s: written to %s", change.name, "disabled itself" if change.config is None else "revised its settings", where)
+
+        kernel.events.on(PluginRevised, revised)
         hangup = getattr(signal, "SIGHUP", None)
         if hangup is not None:
             asyncio.get_running_loop().add_signal_handler(hangup, reloaded)

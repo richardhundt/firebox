@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- Metadata for the use of a service is read at each use, after the Cordis paper's interception. `consumer.settings` is now computed at each read, so a change reaches a plugin that is mounted, with no reload. Before, it was a dict that the kernel made once, at mount.
+- Metadata has three sources, and a later one wins: `Plugin.declares` on the consuming plugin's class, what a group carries (`ctx.intercept`, or the entry of the plugin that mounts the group), and `intercept:` on the consumer's own entry in the deployment file. An entry names a service by its type, as `module:Class`.
+- A plugin that mounts a group takes a changed list of entries in place. `apply`, and a reload on `SIGHUP`, unmount only the plugins that changed inside the group. Before, the whole group was replaced (#10). `Applied` names a plugin inside a group by its path, and has a new field, `intercepted`.
+- A plugin can revise its own entry: `ctx.revise(config)` and `ctx.disable()`. The kernel fires `PluginRevised`, and `python -m firebox run` writes the change into the patch beside the root file.
+- A patch now changes the entries of a group by their ids, as it changes top-level entries. Before, the list under `entries` in a patch replaced the group's whole list.
+- `Plugin.reconfigure` can return an `Applied`, which a plugin that mounts a group uses to report what changed inside. `Applied` is now defined in `firebox.plugin`; `from firebox import Applied` is unchanged.
+
 ## 0.4.0
 
 - Each plugin now runs its own transitions, as a state machine of its own, after the Cordis paper (Algorithm 5). The kernel has no lock over the whole kernel any more. Plugins that do not depend on each other are mounted side by side, a slow `mount` delays only the plugins that depend on it, and a `mount` can wait for another task that changes the plugins.

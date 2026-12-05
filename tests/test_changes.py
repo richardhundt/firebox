@@ -172,8 +172,8 @@ async def test_kernel_38_a_group_is_given_a_new_set_of_plugins(tmp_path: Path) -
     async with kernel:
         assert TRACE == ["b mounted as b"]
 
-    # A plugin that declares its group is the same only when the plugins of its group are.  A changed entry replaces the
-    # group, whether the entry is in the group's settings, in a file that the group includes, or in a group inside it.
+    # A plugin that mounts a group takes the new plugins of its group in place, whether a changed entry is in the group's
+    # settings, in a file that the group includes, or in a group inside it.
     trace = tmp_path / "trace.txt"
     trace.write_text("")
 
@@ -197,17 +197,24 @@ async def test_kernel_38_a_group_is_given_a_new_set_of_plugins(tmp_path: Path) -
     async with kernel:
         assert await kernel.apply(groups("one")) == Applied()
         written("inner.yml", says("a", "two"), says("b", "one"))
-        assert await kernel.apply(groups("one")) == Applied(replaced=("included",))
-        assert await kernel.apply(groups("two")) == Applied(replaced=("inline",))
+        # Each group stays mounted and takes its new plugins in place: the one plugin that changed is replaced, and its
+        # neighbour in the group is left alone.  The result names a plugin inside a group by its path.
+        assert await kernel.apply(groups("one")) == Applied(replaced=("included/a",))
+        assert await kernel.apply(groups("two")) == Applied(replaced=("inline/c",))
         written("deep.yml", says("d", "two"))
-        assert await kernel.apply(groups("two")) == Applied(replaced=("outer",))
+        assert await kernel.apply(groups("two")) == Applied(replaced=("outer/nested/d",))
         assert await kernel.apply(groups("two")) == Applied()
+        # An entry that is added to a group, or taken out of it, is added and removed inside the group.
+        written("inner.yml", says("a", "two"), says("e", "new"))
+        assert await kernel.apply(groups("two")) == Applied(added=("included/e",), removed=("included/b",))
         assert trace.read_text().splitlines() == [
             "a says one", "b says one", "c says one", "d says one",
-            "b unmounted", "a unmounted", "a says two", "b says one",
+            "a unmounted", "a says two",
             "c unmounted", "c says two",
             "d unmounted", "d says two",
+            "b unmounted", "e says new",
         ]
+        assert all(status == ACTIVE for status in kernel.states().values())
 
 
 async def test_kernel_39_a_plugin_takes_new_settings_in_place() -> None:

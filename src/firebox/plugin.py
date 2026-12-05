@@ -46,17 +46,51 @@ class Consumer:
     """The plugin that a factory makes a service for.
 
     ``name`` is the plugin's name with the names of its groups.
-    ``settings`` are the settings that ``Context.intercept`` attached to
-    the service in the plugin's group and in the groups above, merged
-    from the top-level group down, so that the nearest group wins.
+
+    ``settings`` is the metadata for this plugin's use of the service, as
+    it is at the moment of the read.  It is merged from three sources,
+    and a later one wins over an earlier one: what the plugin's class
+    declares (``Plugin.declares``); what ``Context.intercept`` and the
+    entries of the groups attached, from the top-level group down; and
+    what the plugin's own entry carries (``Plugin.intercept``).  A provider
+    that reads it each time it is called sees a change without the
+    consumer being mounted again.
+
     ``defer`` registers a function that the kernel calls when the
     consuming plugin is unmounted, after the plugin's own undos, so that
     the factory can release what it made for this plugin."""
 
-    def __init__(self, name: str, settings: Mapping[str, Any], defer: Callable[[Callable[[], object]], None]) -> None:
+    def __init__(self, name: str, settings: Callable[[], Mapping[str, Any]] | Mapping[str, Any], defer: Callable[[Callable[[], object]], None]) -> None:
         self.name = name
-        self.settings = settings
+        self._settings = settings
         self.defer = defer
+
+    @property
+    def settings(self) -> Mapping[str, Any]:
+        return self._settings() if callable(self._settings) else self._settings
+
+
+@dataclass(frozen=True)
+class Applied:
+    """What ``Group.apply`` did.  A plugin is named by its id, and a
+    plugin inside a group by its id with the group's before it:
+    ``acme/store``."""
+
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    replaced: tuple[str, ...] = ()
+    """Plugins of another class, or with other settings that they did not take in place."""
+    updated: tuple[str, ...] = ()
+    """Plugins that took other settings in place (``Plugin.reconfigure``)."""
+    intercepted: tuple[str, ...] = ()
+    """Plugins whose entry carries other metadata: nothing was unmounted for them."""
+
+    def under(self, id: str) -> Applied:
+        """The same, as what happened inside the group of the plugin *id*."""
+        return Applied(*(tuple(f"{id}/{inner}" for inner in field) for field in (self.added, self.removed, self.replaced, self.updated, self.intercepted)))
+
+    def __add__(self, other: Applied) -> Applied:
+        return Applied(self.added + other.added, self.removed + other.removed, self.replaced + other.replaced, self.updated + other.updated, self.intercepted + other.intercepted)
 
 
 @dataclass(frozen=True)
@@ -147,6 +181,16 @@ class Plugin[C: PluginConfig = PluginConfig]:
 
     needs: ClassVar[tuple[type, ...]] = ()
     provides: ClassVar[tuple[type, ...]] = ()
+    declares: ClassVar[Mapping[type, Mapping[str, Any]]] = {}
+    """Declared metadata: how this plugin means to use a service that it
+    needs.  A provider that is a factory reads it in ``consumer.settings``.
+    What a context carries for the service wins over it."""
+    intercept: Mapping[type, Mapping[str, Any]] = {}
+    """Carried metadata of this plugin's entry: how the deployment wants
+    this plugin to use a service.  For a plugin that mounts a group it
+    holds for the plugins of the group.  It is set from the entry's
+    ``intercept``, or by whoever makes the plugin, and it can change
+    while the plugin is mounted."""
     Config: ClassVar[type[PluginConfig]] = PluginConfig
     """The type of the settings, read from the class as it is written."""
 
@@ -174,13 +218,16 @@ class Plugin[C: PluginConfig = PluginConfig]:
         a group needs what the plugins of its group need from above."""
         return self.needs
 
-    async def reconfigure(self, config: C) -> bool:
+    async def reconfigure(self, config: C) -> bool | Applied:
         """Take new settings while the plugin stays mounted, and return
         ``True`` when the plugin has taken them.  The kernel calls this
         when ``Group.apply`` finds the plugin with other settings, and
         then sets ``self.config`` to *config*.  The default returns
         ``False``: the kernel replaces the plugin with one that is built
-        from the new settings."""
+        from the new settings.
+
+        A plugin that mounts a group returns what it changed inside the
+        group, as an ``Applied``, which the kernel reports with its own."""
         return False
 
     def declared_group(self, root: Path) -> tuple[Mapping[str, Plugin[Any]], Path] | None:
@@ -286,12 +333,27 @@ class Context:
     def intercept(self, service: type, settings: Mapping[str, Any]) -> None:
         """Attach *settings* to the use of *service* by the plugins of
         this plugin's group and of the groups below it, until this plugin
-        is unmounted.  A factory receives them as ``consumer.settings``.
+        is unmounted.  A factory reads them in ``consumer.settings``.
 
-        Settings reach the plugins that are mounted after this call.  A
-        plugin that is already mounted keeps the object it has, until it
-        is replaced."""
+        ``consumer.settings`` is computed at each read, so the settings
+        reach a plugin that is mounted already, when its provider reads
+        them again."""
         self._stack.callback(self._group.intercept(service, settings))
+
+    async def revise(self, config: PluginConfig) -> None:
+        """Give this plugin new settings, from the plugin itself.  The
+        kernel applies them as ``Group.apply`` would: ``reconfigure``,
+        or else a plugin of the same class that is made from *config*
+        takes this one's place.  It then fires ``PluginRevised``, which
+        ``python -m firebox run`` writes to the deployment."""
+        await self._group.revise(self.id, config)
+
+    async def disable(self) -> None:
+        """Take this plugin out of its group, from the plugin itself.
+        The kernel fires ``PluginRevised`` with no settings, which
+        ``python -m firebox run`` writes to the deployment as
+        ``disabled: true``."""
+        await self._group.disable(self.id)
 
     async def enter[T](self, managed: AbstractAsyncContextManager[T] | AbstractContextManager[T]) -> T:
         """Enter *managed*, and leave it when this plugin is unmounted."""

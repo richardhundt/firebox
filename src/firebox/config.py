@@ -60,6 +60,10 @@ class Entry(BaseModel):
     """The plugin: the name of an entry point of the group
     ``firebox.plugins``, or ``module:Class``."""
     config: dict[str, Any] = {}
+    intercept: dict[str, dict[str, Any]] = {}
+    """Metadata for this entry's use of a service, by the service's type
+    as ``module:Class``.  For a group it holds for the plugins of the
+    group.  A provider that is a factory reads it."""
     disabled: bool | None = None
     """An entry that is disabled is not mounted."""
 
@@ -94,7 +98,11 @@ def laid_over(under: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, An
 
 
 def patched(entries: Sequence[Entry], patch: Sequence[Entry]) -> list[Entry]:
-    """*entries* with *patch* over them, by id."""
+    """*entries* with *patch* over them, by id.  The settings of a patch
+    are laid over the entry's member by member.  The one exception is a
+    list of entries under ``entries``, which a group has: it is patched
+    by id in the same way, so that a patch changes one entry of a
+    group and leaves the others."""
     by_id = {entry.id: entry for entry in entries}
     for change in patch:
         there = by_id.get(change.id)
@@ -104,10 +112,24 @@ def patched(entries: Sequence[Entry], patch: Sequence[Entry]) -> list[Entry]:
             by_id[change.id] = Entry(
                 id=change.id,
                 name=change.name if change.name is not None else there.name,
-                config=laid_over(there.config, change.config),
+                config=within(there.config, change.config),
+                intercept=laid_over(there.intercept, change.intercept),
                 disabled=change.disabled if change.disabled is not None else there.disabled,
             )
     return list(by_id.values())
+
+
+def within(under: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
+    """The settings *over* laid over *under*, with the entries of a group patched by id."""
+    merged = laid_over(under, over)
+    held, given = under.get("entries"), over.get("entries")
+    if isinstance(held, list) and isinstance(given, list):
+        try:
+            inner = patched([Entry.model_validate(one) for one in held], [Entry.model_validate(one) for one in given])
+        except ValidationError as error:
+            raise BadEntry(f"the entries of a group: {error}") from error
+        merged["entries"] = [one.model_dump(exclude_defaults=True) for one in inner]
+    return merged
 
 
 def beside(path: Path) -> Path:
@@ -170,4 +192,14 @@ def plugins(entries: Sequence[Entry]) -> dict[str, Plugin[Any]]:
             made[entry.id] = plugin(plugin.Config.model_validate(entry.config))
         except ValidationError as error:
             raise BadEntry(f"the settings of '{entry.id}' ({entry.name}) do not fit: {error}") from error
+        if entry.intercept:
+            made[entry.id].intercept = {service(name, entry.id): settings for name, settings in entry.intercept.items()}
     return made
+
+
+def service(name: str, id: str) -> type:
+    """The service type that the entry *id* names as ``module:Class`` under ``intercept``."""
+    found = member(name)
+    if not isinstance(found, type):
+        raise BadEntry(f"'{name}', under 'intercept' of the entry '{id}', is not a type: {found!r}")
+    return found

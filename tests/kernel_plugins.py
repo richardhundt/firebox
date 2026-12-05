@@ -80,6 +80,26 @@ class SaysPlugin(Plugin[SaysConfig]):
         ctx.defer(lambda: write(f"{ctx.id} unmounted"))
 
 
+class RevisesPlugin(Plugin[SaysConfig]):
+    """Writes a line into the file of its settings when it is mounted.  With the word ``one`` it
+    then gives itself the word ``two``; with the word ``bye`` it takes itself out."""
+
+    async def mount(self, ctx: Context) -> None:
+        ended = asyncio.Event()
+
+        async def run() -> None:
+            if self.config.word == "one":
+                await ctx.revise(SaysConfig(word="two", file=self.config.file))
+            elif self.config.word == "bye":
+                await ctx.disable()
+            else:
+                await ended.wait()
+
+        with open(self.config.file, "a", encoding="utf-8") as file:
+            file.write(f"{ctx.id} says {self.config.word}\n")
+        ctx.spawn(run, stop=ended.set)
+
+
 class StubbornPlugin(Plugin):
     """Its task ignores every cancellation, so it never ends."""
 

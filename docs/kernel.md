@@ -74,7 +74,9 @@ Firebox has no knowledge of the application that is built on it. To make a libra
 | `ctx.provide(Service, value)` | Provides a service that the plugin declared in `provides`, until the plugin is unmounted. Every plugin that needs the service gets `value`. The call returns a `Provision` ("Services"). |
 | `ctx.provide(Service, factory=make)` | Provides the service through a factory. Each plugin that needs the service gets an object of its own ("Services"). |
 | `ctx.later(Service)` | Says that the plugin provides a declared service after its `mount`, and returns the `Provision` to provide it with ("Services"). |
-| `ctx.intercept(Service, settings)` | Attaches settings to the use of a service by the plugins of this plugin's group and of the groups below ("Services"). |
+| `ctx.intercept(Service, settings)` | Attaches metadata to the use of a service by the plugins of this plugin's group and of the groups below ("Services"). |
+| `await ctx.revise(config)` | Gives this plugin new settings, from the plugin itself ("Changing a running group"). |
+| `await ctx.disable()` | Takes this plugin out of its group, from the plugin itself. |
 | `await ctx.enter(manager)` | Enters a sync or async context manager, and exits it at unmount. |
 | `ctx.defer(undo)` | Calls a sync or async function at unmount. |
 | `ctx.ready(callback)` | Registers a sync or async callback. At a start, the kernel calls it when every plugin is mounted and before any task starts. For a plugin that is mounted later, the kernel calls it right after the plugin's `mount`. Do not use it to read once what other plugins registered with a service: a plugin that is mounted later is missed ("Services"). Everything that the callback does through the context is also undone at unmount. |
@@ -181,7 +183,13 @@ await kernel.remove("tap")           # the listener is gone again
 
 **A start and a later change follow the same rules.** A `mount` that raises makes the plugin `failed`: the kernel undoes what the plugin did, logs the error and keeps running, and `add` and `replace` return the state `failed` and do not raise (KERNEL-5, KERNEL-26). A plugin whose need no plugin provides is `inactive`, with the services that it waits for (KERNEL-2, KERNEL-23). The same holds for a plugin whose provider was removed: it waits until a plugin provides the service again (KERNEL-24).
 
-**`apply` compares the new plugins with the present ones by id.** It adds a new id and removes an id that is gone. It leaves a plugin of the same class with equal settings alone. A plugin that declares its group, such as a `group` entry, counts as unchanged only when every plugin of its group is unchanged too. The kernel reads a file that the group includes again to compare them. When a plugin inside the group changed, `apply` replaces the group plugin, and its whole group is mounted again. It asks a plugin of the same class with other settings to take them in place: the plugin overrides `async reconfigure(config)` and returns `True`. A plugin that does not is replaced, and so is a plugin of another class. `apply` raises `Clash` for the new set before it changes anything (KERNEL-38, KERNEL-39).
+**`apply` compares the new plugins with the present ones by id.** It adds a new id and removes an id that is gone. It leaves a plugin of the same class with equal settings alone. It asks a plugin of the same class with other settings to take them in place: the plugin overrides `async reconfigure(config)` and returns `True`. A plugin that does not is replaced, and so is a plugin of another class. `apply` raises `Clash` for the new set before it changes anything (KERNEL-38, KERNEL-39).
+
+**A group takes its new entries in place.** A plugin that mounts a group, such as a `group` entry, stays mounted when its entries change. It applies the new entries to its own group by the same rules, and a group inside it does the same, so only the plugins that changed are unmounted. The kernel reads a file that the group includes again. The group plugin is replaced, with its whole group, only when one of its other settings changed, for example `root`. The result of `apply` names a plugin inside a group by its path, such as `acme/store`.
+
+**An entry's `intercept` changes in place.** When the metadata that an entry carries for a service is all that changed, the kernel gives the mounted plugin the new metadata and unmounts nothing. The result lists the entry under `intercepted` (KERNEL-44).
+
+**A plugin can revise its own entry.** `await ctx.revise(config)` gives the calling plugin new settings: the kernel applies them as `apply` would, in place or by a replacement of the same class. `await ctx.disable()` takes the calling plugin out of its group. After either, the kernel fires `PluginRevised`, with the new settings or with `None`. `python -m firebox run` writes the change into the deployment, so that the next start has it ("A deployment file"; KERNEL-45, CONFIG-12).
 
 **Restarting failed plugins.** The kernel does not restart a failed plugin by itself. The `supervisor` plugin does, by a policy ("Failures and supervision").
 
@@ -207,7 +215,7 @@ The kernel calls the factory when it mounts a plugin that needs the service. The
 | Member of `consumer` | What it is |
 |---|---|
 | `name` | The consuming plugin's name, prefixed with the names of its groups, for example `acme/store`. |
-| `settings` | The settings that `ctx.intercept` attached to this service in the consumer's group and in the groups above. |
+| `settings` | The metadata for this consumer's use of the service, as it is at the moment of the read (see "Metadata" below). |
 | `defer(undo)` | Registers a function that the kernel calls when the consuming plugin is unmounted, after that plugin's own undos. |
 
 For example, a provider gives each plugin a logger that carries the plugin's name:
@@ -221,7 +229,17 @@ ctx.provide(Logger, factory=make)
 
 A consumer does nothing differently: it calls `ctx.get(Logger)`. A service that is made by a factory has no shared object, so `kernel.get(Logger)` raises `NotProvided`.
 
-**Settings for a scope.** `ctx.intercept(Service, settings)` attaches settings to the use of a service. They apply to the plugins of the calling plugin's group and of the groups below it, until the calling plugin is unmounted. The kernel merges the settings from the top-level group down, so the nearest group wins, and a factory receives the result as `consumer.settings`. In the example above, a group could set the log level for its own plugins with `ctx.intercept(Logger, {"level": "debug"})`.
+**Metadata.** A provider that is a factory can treat each consumer differently, by the metadata for that consumer's use of the service. `consumer.settings` is that metadata. The kernel merges it from three sources, and a later source wins over an earlier one:
+
+| Source | Who sets it | How |
+|---|---|---|
+| Declared | The consuming plugin's class | `declares = {Logger: {"level": "info"}}` beside `needs` |
+| Carried by a group | A plugin of the group, for the group and the groups below it; or the entry of the plugin that mounts the group | `ctx.intercept(Logger, {"level": "debug"})`, or `intercept:` on a `group` entry |
+| Carried by the consumer's entry | The deployment file | `intercept:` on the consumer's entry |
+
+Among the groups, the kernel merges from the top-level group down, so the nearest group wins. What a context carries wins over what the plugin declares, so a deployment can constrain a plugin without changing it.
+
+**The metadata is read at each use.** `consumer.settings` is computed each time it is read. A provider that reads it when it is called therefore sees a change at once, and the consumer is not mounted again. A provider that copies it when the factory runs keeps the copy. A service that is one shared object has no consumer, so it cannot be given metadata for each caller: use a factory for a service that is to be intercepted (KERNEL-44).
 
 **A hook for wrapping a service.** The kernel fires `Providing`, an `Around` event, each time it hands a service to a plugin. A listener wraps that step: it receives the event and `next`, and it can return another object in place of the service, for example a wrapper that logs every call:
 
@@ -352,6 +370,7 @@ A deployment is a list of entries that `load` composes from a root file and its 
 | `id` | The entry's name. A patch finds an entry by its `id`, and the plugin reads it as `ctx.id`. |
 | `name` | The plugin. `module:Class` names a class in a module. A short name is an entry point in the entry-point group `firebox.plugins`. A package registers its plugins there in its `pyproject.toml`. Firebox itself registers one short name, `group`. A patch entry can omit `name`: the entry then keeps its plugin. |
 | `config` | The plugin's settings. |
+| `intercept` | Metadata for this entry's use of a service, by the service's type as `module:Class`: `intercept: {"shop.stores:Store": {readonly: true}}`. On a `group` entry it holds for the plugins of the group ("Services"). A patch is laid over it member by member. |
 | `disabled` | With `true`, the kernel does not mount the entry. |
 
 ```toml
@@ -360,7 +379,7 @@ A deployment is a list of entries that `load` composes from a root file and its 
 store = "shop:Store"
 ```
 
-**Patches.** `load("firebox.yml")` reads the root file, then `firebox.patch.yml` next to it if that file exists, then each patch that the caller names, in that order. The automatic patch takes its name from the root file: `shop.patch.yml` belongs to `shop.yml`. A patch entry with an existing id changes that entry: a mapping in `config` is merged into the existing mapping key by key, at every level of nesting, and any other value, including a list, replaces the existing value. A patch entry with a new id adds an entry. Put the settings that are the same everywhere in the root file, and machine-specific ports and directories in a patch.
+**Patches.** `load("firebox.yml")` reads the root file, then `firebox.patch.yml` next to it if that file exists, then each patch that the caller names, in that order. The automatic patch takes its name from the root file: `shop.patch.yml` belongs to `shop.yml`. A patch entry with an existing id changes that entry: a mapping in `config` is merged into the existing mapping key by key, at every level of nesting, and any other value, including a list, replaces the existing value. The one exception is the list under `entries` in the settings of a group: a patch changes the entries of a group by their ids, as it changes the top-level entries, so a patch can change one plugin of a group and leave the others. A patch entry with a new id adds an entry. Put the settings that are the same everywhere in the root file, and machine-specific ports and directories in a patch.
 
 **A patch that changes an entry's plugin keeps the entry's settings.** A patch merges new settings into the existing ones. It does not start from empty settings, and it cannot remove a key. The new plugin is therefore built from the previous plugin's `config`, and one key that the new plugin does not accept is enough for `BadEntry: the settings of 'store' (shop:Memory) do not fit`. To replace a plugin, disable its entry in the patch and add an entry with another id:
 
@@ -413,19 +432,21 @@ Each rule has a test of the same number in `tests/`.
 | KERNEL-28 | `run` does not stop for a task that the kernel ended because its plugin was unmounted. When the kernel has ended every task that there was at the start, `run` waits on the tasks that there are then, and raises `NothingToRun` when there are none. |
 | KERNEL-29 | A provided object must be an instance of the service type, which is a class or a protocol: `ctx.provide` raises `WrongService` otherwise. A type that `isinstance` cannot check, such as a protocol that is not runtime-checkable, is accepted. A service is provided as an object or as a factory, and never as both or neither. |
 | KERNEL-30 | With `ctx.provide(Service, factory=make)`, the kernel calls `make(consumer)` for each plugin that needs the service, when it mounts that plugin. The factory can be a coroutine function. What `consumer.defer` registers runs when that plugin is unmounted, after the plugin's own undos. The object is checked like any other. A service with a factory has no shared object to get. |
-| KERNEL-31 | `ctx.intercept(Service, settings)` attaches settings to a service for the plugins of the caller's group and of the groups below, until the caller is unmounted. A factory receives the settings merged from the top-level group down. A plugin that is already mounted keeps its object until it is replaced. |
+| KERNEL-31 | `ctx.intercept(Service, settings)` attaches metadata to a service for the plugins of the caller's group and of the groups below, until the caller is unmounted. A factory reads it in `consumer.settings`, merged from the top-level group down. |
 | KERNEL-32 | The kernel fires `Providing` when it hands a service to a plugin that it mounts. A listener is around that step and can return another object, which must be an instance of the service type. A listener reaches the plugins that are mounted after it is registered. |
 | KERNEL-33 | The kernel fires `PluginChanged` each time a plugin enters a state, `loading` and `unloading` included, and `PluginRemoved` when a plugin is removed. A listener that raises is logged, and the kernel goes on. |
 | KERNEL-34 | When a task of a plugin ends with an error, the kernel unmounts the plugin, after the plugins that depend on it, marks it as `failed`, and fires `PluginFailed`. When no listener answers `True`, `run` stops and raises the error, also for a plugin that was added after the start. When a listener answers `True`, the run goes on. `fail(error)` ends a run with an error of the caller's choice. |
 | KERNEL-35 | `serial(event, nearest=True)` asks the listeners of the group where the event is fired first, then those of each group above, and none below. The kernel fires `PluginFailed` this way, so the listener nearest to a failed plugin is asked first, and a listener inside a group is not asked about a plugin outside it. |
 | KERNEL-36 | The `supervisor` plugin answers `PluginFailed` and restarts the plugin by replacing it with itself, after `delay` seconds, which grow by `backoff`. After `restarts` restarts of one plugin within `within` seconds it gives up: with `stop` the run ends with the plugin's error, and with `leave` the plugin stays failed. It restarts a plugin whose `mount` keeps failing as well, and a plugin that asks with `RestartWanted`. |
 | KERNEL-37 | `ctx.later(Service)` says that a declared service comes after `mount`, and the plugins that need it wait. `Provision.provide` provides the service, as an object or through a factory, and the kernel mounts the plugins that waited. `Provision.withdraw` first unmounts the plugins that were mounted against the service, and then takes the service away. |
-| KERNEL-38 | `apply` makes a new set of plugins the plugins of a group. It adds, removes and replaces by id, and leaves a plugin of the same class with equal settings alone. It replaces a plugin that declares its group when a plugin of that group changed, in the group's settings, in an included file, or in a group inside it. It unmounts what goes before it mounts what comes. It raises `Clash` for the new set before anything changes. |
+| KERNEL-38 | `apply` makes a new set of plugins the plugins of a group. It adds, removes and replaces by id, and leaves a plugin of the same class with equal settings alone. A plugin that mounts a group takes the new plugins of its group in place, at any depth, also when the change is in a file that the group includes: only the plugins that changed are unmounted, and the result names them by their paths. It unmounts what goes before it mounts what comes. It raises `Clash` for the new set before anything changes. |
 | KERNEL-39 | A plugin that overrides `reconfigure` and returns `True` takes new settings in place during `apply`: it stays mounted, and the kernel sets its `config`. A plugin that does not is replaced. |
 | KERNEL-40 | A plugin passes through the states `loading` and `unloading`, and `states()` and `PluginChanged` show them. A plugin that is loading provides nothing yet, so a plugin that needs its service is inactive. A plugin that is unloading has stopped providing, and the plugins that read its services are unmounted before its own undo runs. |
 | KERNEL-41 | `add`, `remove`, `replace` and `apply` return when every plugin that was at rest when the call was made is at rest again. They do not wait for a transition that was under way before the call. `quiet()` waits until no plugin is in transition. |
 | KERNEL-42 | A `mount` can wait for another task that changes the plugins of the kernel. |
 | KERNEL-43 | A start mounts plugins that do not depend on each other side by side, and a plugin that needs a service when the service is provided, wherever it is listed. |
+| KERNEL-44 | `consumer.settings` is computed at each read. It merges what the consuming plugin declares (`Plugin.declares`), what the groups carry from the top-level group down (`ctx.intercept`, and the entry of a plugin that mounts a group), and what the consumer's own entry carries (`Plugin.intercept`); a later one wins. Metadata that changes reaches a plugin that is mounted, and `apply` gives an entry other metadata without unmounting anything. |
+| KERNEL-45 | `ctx.revise(config)` gives the calling plugin new settings, in place or by a replacement of its class, and `ctx.disable()` takes it out of its group. The kernel fires `PluginRevised` after either, with the settings or with `None`. |
 
 | Rule | |
 |---|---|
@@ -439,6 +460,8 @@ Each rule has a test of the same number in `tests/`.
 | CONFIG-8 | When one or more tasks ignore cancellation, `run` ends the process itself. It first lets the kernel unmount everything else. Then it writes to the standard error any error that stopped the kernel, followed by the names of those tasks, and exits with status 1 without waiting for the tasks. |
 | CONFIG-9 | On `SIGHUP`, `run` reads the deployment file again and applies it to the running kernel. It logs what changed. A file that is wrong is logged and changes nothing. |
 | CONFIG-10 | `plan` lists a plugin that would wait and reports, on standard error, what it would wait for: a need that no plugin provides, or a circle of needs. With `--strict` that ends `plan` with status 1. `run --strict` ends the run with `NotActive` when a plugin is not active after the start. |
+| CONFIG-11 | An entry's `intercept` names a service by its type as `module:Class` and gives metadata for the entry's use of it. The plugin of the entry carries it, a patch is laid over it member by member, and `plan` prints it. A name that is no type is `BadEntry`. |
+| CONFIG-12 | `run` writes what a plugin changed of its own entry into the patch beside the root file, which it makes when it is not there: the new settings, or `disabled: true`, for a plugin inside a group under the group's entries. The root file and a named patch are not written. The next start reads the change. A patch changes the entries of a group by their ids, so the group's other entries stay as they are. |
 
 ## Design choices
 
@@ -462,7 +485,8 @@ Each rule has a test of the same number in `tests/`.
 
 - **The provider decides whether a service is shared.** Whether an object can be shared is a property of the service. A consumer calls `ctx.get` in both cases. *Cost:* a consumer cannot ask for an object of its own from a provider that shares one.
 - **A factory is named by a keyword, `factory=`.** A class is callable and so are some objects, so the kernel cannot tell a factory from a service by looking at it.
-- **A plugin reads the service that it was mounted against, until it is unmounted.** Cordis does the same: a component reads the same bindings for as long as it is loaded, and it is loaded again when the provider of one of its services changes (the Cordis paper, section 5.1.3). What Cordis reads at each use is the interception metadata, so a change of that metadata needs no reload there (section 5.2.1). Firebox reads the `ctx.intercept` settings once, when it mounts the consumer. *Cost:* a new setting or hook reaches a running plugin only when that plugin is replaced. This is a gap to Cordis that is still open, and not a design decision.
+- **A plugin reads the service that it was mounted against, until it is unmounted.** Cordis does the same: a component reads the same bindings for as long as it is loaded, and it is loaded again when the provider of one of its services changes (the Cordis paper, section 5.1.3).
+- **Metadata is read at each use, and what a context carries wins over what a plugin declares.** This is the paper's interception (Definitions 26 and 27): a provider is a function of the metadata, and the metadata changes without a reload (section 5.2.1). In firebox the provider is a factory, and the object that it made reads `consumer.settings` when it is called. *Cost:* a service that is one shared object cannot be intercepted for each caller. A listener of `Providing` still reaches a running plugin only when that plugin is replaced.
 - **The kernel checks the service type when it can.** `isinstance` finds a plugin that provides the wrong object at once. A protocol that is not runtime-checkable is left to the type checker, as Python does.
 - **A declared service that never arrives leaves its dependents waiting,** as in Cordis. `ctx.later` is a convenience: it returns the `Provision` through which a plugin provides a service after its `mount`.
 - **A plugin that declares a need for the group it mounts is a consumer too.** The kernel hands it the service, and a factory makes an object for it. *Cost:* one object that nobody uses.
@@ -523,13 +547,16 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 | Entries are loaded together, in no arranged order | The same at a start. At a stop, firebox unmounts one plugin after another, in the reverse of the order of mounting, which is one of the orders that the paper allows. |
 | A plugin can provide and withdraw a service at any time while it is active | The same, through the `Provision` that `ctx.provide` and `ctx.later` return. |
 | A provider is a function from settings to a value, so each consumer can get a value of its own | `ctx.provide(Service, factory=make)` |
-| The loader applies a changed configuration file to the running system | `Group.apply`, and `SIGHUP` under `python -m firebox run`. A group whose entries changed is replaced as a whole. |
+| The loader applies a changed configuration file to the running system | `Group.apply`, and `SIGHUP` under `python -m firebox run`. |
 | A changed configuration restarts a component, unless the component takes it in place | The same: `Plugin.reconfigure` |
 | The loader replaces modules whose source changed | Not built, and not planned. A reloaded Python module yields new classes, and a service is identified by its class. |
 | A component that failed is not retried until it is revised | The same in the kernel. The `supervisor` plugin restarts failed plugins by a policy, which Cordis does not have. |
-| A group of entries, and `include` for a file of entries with patches over it, which it also writes back | The built-in `group` plugin, with `include` and `entries`. Firebox never writes a deployment file back. |
-| Interception metadata is consulted each time a service is used, so it changes without a reload | The `ctx.intercept` settings are read once, when the consumer is mounted. This is not yet as in Cordis. The event `Providing`, which is around the handing over of a service, is firebox's own. |
-| `ctx.intercept(name, config)`: settings for a service within a scope | `ctx.intercept(Service, settings)`. A factory receives the settings. |
+| A group of entries, and `include` for a file of entries | The built-in `group` plugin, with `include` and `entries`. |
+| Interception metadata is consulted each time a service is used, so it changes without a reload | The same: `consumer.settings` is computed at each read. The event `Providing`, which is around the handing over of a service, is firebox's own. |
+| Metadata is declared by a component and carried by a context, and the context's wins | The same: `Plugin.declares`, then `ctx.intercept` and an entry's `intercept`. |
+| `ctx.intercept(name, config)`: metadata for a service within a scope | `ctx.intercept(Service, settings)`. A service is named by its type, so a deployment file names it as `module:Class`. |
+| A group applies a changed list of entries as a diff over its children, and so on down the tree | The same: a `group` entry takes its new entries in place. |
+| A component that revises its own configuration, or disables itself, has the change written back to its entry | `ctx.revise` and `ctx.disable`, and the event `PluginRevised`. `python -m firebox run` writes the change into the patch beside the root file. The root file and a named patch are never written, because they are written by hand. |
 | Events about the framework itself: a listener registered, an event fired, a plugin's state | `PluginChanged`, `PluginRemoved` and `PluginFailed` for a plugin's state. Listeners are listed in the startup log, and no event is fired for them. |
 
 ## Limitations
@@ -540,8 +567,9 @@ Firebox takes its vocabulary, its five firing methods and its plugin lifecycle f
 - **Plugins are trusted, not sandboxed.** A plugin runs with the full access of the process. It can reach any store or secret the process can reach, and it can change other parts of the application directly, bypassing events.
 - **Patches can override settings, but not remove them.** A patch that swaps the plugin under an id keeps the settings already there, so the new plugin must accept them. If it does not, disable the entry and add a separate one ("Patches").
 - **A plugin that is mounted again starts from nothing.** The kernel undoes what the plugin did and calls `mount` again, so the plugin's in-memory state is lost unless a service that outlives it holds that state.
-- **A factory, a setting and a hook reach a plugin when it is mounted.** A plugin that is already running keeps the object it has, until it is replaced ("Services").
-- **`apply` replaces a whole group when one plugin inside it changed.** The kernel finds the change, in the group's settings or in an included file, but it does not yet apply the change inside the group ([issue 10](https://github.com/richardhundt/firebox/issues/10)).
+- **A new factory and a new `Providing` listener reach a plugin when it is mounted.** A plugin that is already running keeps the object it has, until it is replaced. Metadata is different: it reaches a running plugin at the next read ("Services").
+- **A write-back loses the comments of the patch file.** `python -m firebox run` reads the patch beside the root file, changes one entry and writes the file again as plain YAML.
+- **`ctx.revise` needs a plugin that is made from its settings alone.** When the plugin does not take the settings in place, the kernel makes a new one with `type(plugin)(config)`.
 - **A task that ends without an error is not a failure.** `run` stops when such a task was started at the start, and nothing happens when it belongs to a plugin that was added later.
 - **A `mount` that has begun runs to its end.** The kernel does not interrupt it when the plugin's services change meanwhile: it unmounts the plugin right after the `mount`. A `mount` that never returns keeps its plugin `loading` for ever.
 - **`run` watches only the tasks that exist when the kernel finishes starting.** A task in a group mounted later is not watched: when that task ends, the kernel keeps running.
