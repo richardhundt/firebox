@@ -49,7 +49,7 @@ test = [
 
 [project.urls]
 Repository = "https://github.com/richardhundt/firebox"
-Documentation = "https://github.com/richardhundt/firebox/blob/main/docs/kernel.md"
+Documentation = "https://richardhundt.github.io/firebox/"
 Changelog = "https://github.com/richardhundt/firebox/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]

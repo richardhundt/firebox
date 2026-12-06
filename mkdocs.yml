@@ -1,0 +1,74 @@
+site_name: Firebox
+site_description: A lightweight plugin microkernel for long-running Python applications — typed dependency injection, automatic reverse teardown, live reloads, supervision, and multi-tenant isolation.
+site_url: https://richardhundt.github.io/firebox/
+repo_url: https://github.com/richardhundt/firebox
+repo_name: richardhundt/firebox
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  font:
+    text: Instrument Sans
+    code: IBM Plex Mono
+  palette:
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+  icon:
+    repo: fontawesome/brands/github
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+extra_css:
+  - stylesheets/extra.css
+
+hooks:
+  - docs_hooks.py
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+  - pymdownx.details
+  - pymdownx.inlinehilite
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra:
+  generator: false
+
+nav:
+  - Overview:
+      - index.md
+  - Kernel Reference:
+      - kernel.md
+  - Changelog:
+      - changelog.md

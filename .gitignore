@@ -6,3 +6,4 @@ _venv/
 build/
 dist/
 .pytest_cache/
+site/
