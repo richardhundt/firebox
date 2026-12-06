@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+Documentation only: the code is unchanged from 0.6.0.
+
+- Restructured `README.md` for quick scanning and standard technical prose.
+
 ## 0.6.0
 
 - **A run no longer ends because a task ends.** `Kernel.run` and `python -m firebox run` last until the run is ended: a plugin calls the new `ctx.home.finish()` or `ctx.home.fail(error)`, the process receives `SIGINT` or `SIGTERM`, or the caller cancels `run`. A deployment that ended because its task returned must now call `finish()`.
