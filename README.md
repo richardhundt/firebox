@@ -1,5 +1,10 @@
 # Firebox
 
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-d97706?logo=materialformkdocs&logoColor=white)](https://richardhundt.github.io/firebox/)
+[![PyPI](https://img.shields.io/pypi/v/firebox?logo=pypi&logoColor=white)](https://pypi.org/project/firebox/)
+[![Tests](https://github.com/richardhundt/firebox/actions/workflows/tests.yml/badge.svg)](https://github.com/richardhundt/firebox/actions/workflows/tests.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-16a34a)](LICENSE)
+
 Firebox is a lightweight plugin microkernel for long-running Python applications (~3,500 lines over `asyncio`, Pydantic, and PyYAML). Declare what each plugin needs and provides in Python, compose deployments in layered YAML, and let the kernel handle dependency ordering, leak-free teardown, live reloads, supervision, and multi-tenant isolation.
 
 - **Typed dependency injection:** Services are keyed by Python class or `typing.Protocol`—no string registries, full type-checker support, and upfront dependency validation (`python -m firebox plan`).
