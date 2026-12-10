@@ -3,6 +3,11 @@
 Firebox is a lightweight plugin microkernel for long-running Python applications (~3,500 lines over `asyncio`, Pydantic, and PyYAML). Declare what each plugin needs and provides in Python, compose deployments in layered YAML, and let the kernel handle dependency ordering, leak-free teardown, live reloads, supervision, and multi-tenant isolation.
 
 <div class="fb-grid">
+  <a class="fb-card" href="api/">
+    <span class="fb-card__label">Library · Python 3.13+</span>
+    <span class="fb-card__title">API Reference</span>
+    <span class="fb-card__body">Auto-generated reference for Kernel, Plugin, Context, Events, GroupOf, Supervisor, Hmr, and config loaders.</span>
+  </a>
   <a class="fb-card" href="kernel/">
     <span class="fb-card__label">Reference</span>
     <span class="fb-card__title">Kernel Specification</span>
@@ -12,11 +17,6 @@ Firebox is a lightweight plugin microkernel for long-running Python applications
     <span class="fb-card__label">Releases</span>
     <span class="fb-card__title">Changelog</span>
     <span class="fb-card__body">Version history from 0.1.0 through 0.6.1, including realms, hot module replacement, and per-plugin state machines.</span>
-  </a>
-  <a class="fb-card" href="https://github.com/richardhundt/firebox/tree/main/examples/greeter">
-    <span class="fb-card__label">Example</span>
-    <span class="fb-card__title">Greeter Deployment</span>
-    <span class="fb-card__body">Runnable end-to-end example with typed services, events, tasks, and a YAML patch overlay.</span>
   </a>
 </div>
 

@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "src/**"
       - "CHANGELOG.md"
       - "mkdocs.yml"
       - "docs_hooks.py"
@@ -28,8 +29,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install MkDocs Material
-        run: python -m pip install --no-cache-dir mkdocs-material
+      - name: Install MkDocs Material & mkdocstrings
+        run: python -m pip install --no-cache-dir mkdocs-material "mkdocstrings[python]"
       - name: Build site
         run: mkdocs build --strict
       - uses: actions/configure-pages@v5

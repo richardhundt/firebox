@@ -41,6 +41,22 @@ theme:
 extra_css:
   - stylesheets/extra.css
 
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_root_heading: true
+            show_signature_annotations: true
+            show_source: false
+            signature_crossrefs: true
+
 hooks:
   - docs_hooks.py
 
@@ -70,5 +86,7 @@ nav:
       - index.md
   - Kernel Reference:
       - kernel.md
+  - API Reference:
+      - api.md
   - Changelog:
       - changelog.md
